@@ -1398,9 +1398,16 @@ class Run:
                 return
             if code != 0:
                 reason = (err or out).strip().splitlines()
-                self.log("qa-run stopped: " + (reason[0] if reason else f"exit code {code}"))
+                message = reason[0] if reason else f"exit code {code}"
                 self.sync_stages()
-                self.set_status("stopped", reason[0] if reason else "")
+                failed = [s for s in self.state.get("stages", []) if s.get("status") == "failed"]
+                if failed and failed[-1].get("name") == "execution":
+                    # Tests that fail are a result, not a crash: keep going so the
+                    # failure analysis, review and report can say what happened.
+                    self.log("Execution reported failing tests; carrying on to the analysis.")
+                    continue
+                self.log("qa-run stopped: " + message)
+                self.set_status("stopped", message)
                 return
             if not out.strip():
                 self.set_status("stopped", "qa-run produced no output")
