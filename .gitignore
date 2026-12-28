@@ -30,3 +30,6 @@ ui/workspace/node_modules/
 ui/workspace/screenshots/
 ui/workspace/test-results/
 ui/workspace/playwright-report/
+
+# OpenRouter key for local runs — never committed
+ui/openrouter.key

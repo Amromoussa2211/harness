@@ -64,7 +64,7 @@ DEFAULT_SETTINGS = {
     "local_base_url": "",        # last-resort local model (Ollama, LM Studio)
     "local_model": "",
     "temperature": 0.3,
-    "max_free_models": 4,
+    "max_free_models": 12,
 }
 
 OPENROUTER_KEY_FILE = UI_DIR / "openrouter.key"
@@ -162,7 +162,7 @@ def harness_env(settings: dict) -> dict:
         env["AI_PROVIDER"] = "openrouter"
         env["OPENROUTER_API_KEY"] = key
         env["OPENROUTER_MODELS"] = ",".join(chain["models"])
-        env["OPENROUTER_MAX_MODELS"] = str(settings.get("max_free_models", 4))
+        env["OPENROUTER_MAX_MODELS"] = str(settings.get("max_free_models", 12))
         env["AI_MODEL"] = chain["models"][0]
         return env
 
@@ -206,7 +206,7 @@ def resolve_chain(settings: dict, refresh: bool = False) -> dict:
         try:
             from ai.provider import fetch_openrouter_free_models
             found = fetch_openrouter_free_models(openrouter_key(settings),
-                                                 limit=int(settings.get("max_free_models", 4)))
+                                                 limit=int(settings.get("max_free_models", 12)))
             models = ["openrouter/free"] + [m["id"] for m in found if m["id"] != "openrouter/free"]
             CHAIN_CACHE.update({"at": now, "models": models, "error": ""})
         except Exception as exc:  # network down, module missing, ...
@@ -1015,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         if data.get("max_free_models"):
             try:
-                settings["max_free_models"] = max(1, min(10, int(data["max_free_models"])))
+                settings["max_free_models"] = max(1, min(25, int(data["max_free_models"])))
             except (TypeError, ValueError):
                 pass
         if data.get("api_key") == "__clear__":
@@ -1040,7 +1040,7 @@ def settings_view() -> dict:
         "local_base_url": settings.get("local_base_url", ""),
         "local_model": settings.get("local_model", ""),
         "temperature": settings.get("temperature", 0.3),
-        "max_free_models": settings.get("max_free_models", 4),
+        "max_free_models": settings.get("max_free_models", 12),
         "api_key_set": bool(key),
         "api_key_source": ("env" if os.environ.get("OPENROUTER_API_KEY")
                            else "file" if OPENROUTER_KEY_FILE.exists() and key else

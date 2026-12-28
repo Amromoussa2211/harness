@@ -727,13 +727,46 @@ class FallbackProvider(LLMProvider):
     name = "fallback"
 
     def __init__(self, endpoints: list[dict], temperature: float = 0.3,
-                 timeout_s: float = 120.0, **kwargs: Any) -> None:
+                 timeout_s: float = 120.0, backoff_s: float = 1.5,
+                 chain_backoff_s: float = 8.0, **kwargs: Any) -> None:
         self.endpoints = [e for e in endpoints if e.get("base_url") and e.get("model")]
         self.model = self.endpoints[0]["model"] if self.endpoints else "none"
         self.temperature = temperature
         self.timeout_s = timeout_s
+        self.backoff_s = backoff_s
+        self.chain_backoff_s = chain_backoff_s
         self.last_model = ""
         self.attempts: list[dict] = []
+
+    def _attempt(self, endpoint: dict, messages: list[dict], **kwargs: Any) -> dict:
+        """One call to one model, with a single short backoff retry."""
+        label = endpoint.get("label") or endpoint["base_url"]
+        provider = LocalProvider(
+            base_url=endpoint["base_url"],
+            model=endpoint["model"],
+            api_key=endpoint.get("api_key", ""),
+            temperature=self.temperature,
+            timeout_s=self.timeout_s,
+        )
+        last: dict = {}
+        for attempt in range(2):
+            result = provider.chat_completion(messages, **kwargs)
+            error = result.get("error")
+            parsed = None if error else parse_json_response(result.get("content", ""))
+            if not error and parsed is not None:
+                return result
+            last = {
+                "error": error or "the reply was not JSON",
+                "rate_limited": "429" in str(error) or "rate" in str(error).lower(),
+            }
+            if attempt == 0:
+                # A busy free pool is the normal case here: pause and try once more.
+                time.sleep(self.backoff_s * (2 if last["rate_limited"] else 1))
+                print(f"WARNING: {label} model {endpoint['model']} failed ({last['error'][:120]}); retrying once.",
+                      file=sys.stderr)
+        return {"error": last.get("error", "unknown failure"),
+                "rate_limited": bool(last.get("rate_limited")),
+                "error_type": "RateLimited" if last.get("rate_limited") else "ModelFailed"}
 
     def chat_completion(self, messages: list[dict], **kwargs: Any) -> dict:
         if not self.endpoints:
@@ -742,39 +775,39 @@ class FallbackProvider(LLMProvider):
                 "error_type": "NoModelsConfigured",
                 "token_usage": TokenUsage(),
             }
-        failures = []
-        for endpoint in self.endpoints:
-            label = endpoint.get("label") or endpoint["base_url"]
-            provider = LocalProvider(
-                base_url=endpoint["base_url"],
-                model=endpoint["model"],
-                api_key=endpoint.get("api_key", ""),
-                temperature=self.temperature,
-                timeout_s=self.timeout_s,
-            )
-            result = provider.chat_completion(messages, **kwargs)
-            error = result.get("error")
-            parsed = None if error else parse_json_response(result.get("content", ""))
-            if not error and parsed is not None:
-                self.last_model = result.get("raw_model") or endpoint["model"]
-                result["raw_model"] = self.last_model
-                result["raw_provider"] = label
-                result["model_attempts"] = failures
-                self.attempts.append({
-                    "model": self.last_model, "label": label,
-                    "ok": True, "skipped": failures,
-                })
-                return result
-            reason = error or "the reply was not JSON"
-            failures.append({"model": endpoint["model"], "label": label, "error": str(reason)[:200]})
-            print(f"WARNING: {label} model {endpoint['model']} failed ({reason}); trying the next model.",
-                  file=sys.stderr)
+        failures: list[dict] = []
+        # Two passes over the whole chain: the free pool is shared, so a stage
+        # that hit nothing but 429s a moment ago often succeeds on a second look.
+        for sweep in range(2):
+            if sweep:
+                print("WARNING: every model was busy; waiting and walking the chain again.", file=sys.stderr)
+                time.sleep(self.chain_backoff_s)
+            for endpoint in self.endpoints:
+                label = endpoint.get("label") or endpoint["base_url"]
+                result = self._attempt(endpoint, messages, **kwargs)
+                if not result.get("error"):
+                    self.last_model = result.get("raw_model") or endpoint["model"]
+                    result["raw_model"] = self.last_model
+                    result["raw_provider"] = label
+                    result["model_attempts"] = failures
+                    self.attempts.append({"model": self.last_model, "label": label,
+                                          "ok": True, "skipped": failures})
+                    return result
+                failures.append({"model": endpoint["model"], "label": label,
+                                 "error": str(result.get("error"))[:200],
+                                 "rate_limited": result.get("rate_limited", False)})
+                print(f"WARNING: {label} model {endpoint['model']} failed "
+                      f"({str(result.get('error'))[:120]}); trying the next model.", file=sys.stderr)
 
+        all_rate_limited = bool(failures) and all(f.get("rate_limited") for f in failures)
         self.attempts.append({"model": None, "label": "all", "ok": False, "skipped": failures})
         return {
-            "error": "Every model in the chain failed: " + "; ".join(
-                f"{f['model']}: {f['error']}" for f in failures)[:800],
-            "error_type": "AllModelsFailed",
+            "error": (
+                "Every free model was rate-limited after two passes: "
+                if all_rate_limited else
+                "Every model in the chain failed: "
+            ) + "; ".join(f"{f['model']}: {f['error']}" for f in failures)[:900],
+            "error_type": "AllModelsRateLimited" if all_rate_limited else "AllModelsFailed",
             "token_usage": TokenUsage(),
             "model_attempts": failures,
         }
@@ -805,14 +838,14 @@ class OpenRouterProvider(FallbackProvider):
         pinned = model or os.environ.get("OPENROUTER_MODEL", "")
         configured = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") if m.strip()]
         try:
-            max_models = int(os.environ.get("OPENROUTER_MAX_MODELS", "4"))
+            max_models = int(os.environ.get("OPENROUTER_MAX_MODELS", "12"))
         except ValueError:
-            max_models = 4
+            max_models = 12
 
         if configured:
             models = configured[:max_models] if max_models > 0 else configured
         else:
-            discovered = fetch_openrouter_free_models(key, limit=max_models or 4)
+            discovered = fetch_openrouter_free_models(key, limit=max_models or 12)
             # The router first: it picks whichever free model is available now.
             models = ["openrouter/free"] + [m["id"] for m in discovered
                                             if m["id"] != "openrouter/free"]
