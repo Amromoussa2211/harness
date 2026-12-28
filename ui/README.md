@@ -11,8 +11,8 @@ python3 ui/server.py --port 9000
 
 ## Run it locally
 
-Written for a clean clone on macOS. You need Python 3.11 or newer, Node 18 or newer
-with npm, and Google Chrome installed. Playwright drives your installed Chrome, so it
+Written for a clean clone on macOS. You need Python 3.10 or newer (tested on 3.10.12
+and 3.12), Node 18 or newer with npm, and Google Chrome installed. Playwright drives your installed Chrome, so it
 downloads no browsers.
 
 ```bash
