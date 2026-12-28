@@ -733,16 +733,27 @@ class FallbackProvider(LLMProvider):
     def __init__(self, endpoints: list[dict], temperature: float = 0.3,
                  timeout_s: float = 120.0, backoff_s: float = 1.5,
                  chain_backoff_s: float = 8.0, model_timeout_s: float = 35.0,
-                 second_pass_models: int = 4, **kwargs: Any) -> None:
+                 second_pass_models: int = 4, chain_budget_s: float = 75.0,
+                 **kwargs: Any) -> None:
         self.endpoints = [e for e in endpoints if e.get("base_url") and e.get("model")]
         self.model = self.endpoints[0]["model"] if self.endpoints else "none"
         self.temperature = temperature
         # A dead model must not hold a stage: cap the per-call timeout, whatever
         # the run-level AI_TIMEOUT_S says.
-        self.timeout_s = min(float(timeout_s or model_timeout_s), model_timeout_s)
+        try:
+            cap = float(os.environ.get("AI_MODEL_TIMEOUT_S", model_timeout_s))
+        except ValueError:
+            cap = float(model_timeout_s)
+        self.timeout_s = min(float(timeout_s or cap), cap)
         self.backoff_s = backoff_s
         self.chain_backoff_s = chain_backoff_s
         self.second_pass_models = second_pass_models
+        # A stage must not spend minutes walking a jammed pool: after this many
+        # seconds the walk stops and reports what it has.
+        try:
+            self.chain_budget_s = float(os.environ.get("AI_CHAIN_BUDGET_S", chain_budget_s))
+        except ValueError:
+            self.chain_budget_s = float(chain_budget_s)
         self.last_model = ""
         self.attempts: list[dict] = []
 
@@ -799,7 +810,11 @@ class FallbackProvider(LLMProvider):
         failures: list[dict] = []
         # Two passes over the whole chain: the free pool is shared, so a stage
         # that hit nothing but 429s a moment ago often succeeds on a second look.
+        deadline = time.time() + self.chain_budget_s
         for sweep in range(2):
+            if sweep and time.time() >= deadline:
+                print("WARNING: chain budget spent; skipping the second pass.", file=sys.stderr)
+                break
             if sweep:
                 print("WARNING: every model was busy; waiting and walking the chain again.", file=sys.stderr)
                 time.sleep(self.chain_backoff_s)
@@ -810,6 +825,11 @@ class FallbackProvider(LLMProvider):
             if sweep == 1 and self.second_pass_models > 0:
                 candidates = candidates[:self.second_pass_models]
             for endpoint in candidates:
+                if time.time() >= deadline:
+                    print(f"WARNING: chain budget of {self.chain_budget_s:.0f}s spent "
+                          f"after {len(self.attempts)} attempts; stopping the walk.",
+                          file=sys.stderr)
+                    break
                 label = endpoint.get("label") or endpoint["base_url"]
                 result = self._attempt(endpoint, messages, **kwargs)
                 if not result.get("error"):
