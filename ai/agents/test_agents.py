@@ -27,6 +27,10 @@ Each scenario must include:
 - name: concise test name
 - description: what is being tested
 - linked_spec: which specification item this tests
+- priority: P0 | P1 | P2 | P3. P0 blocks the product working at all, P1 is a core
+  path a user needs (sign in, pay, search, anything that loses data), P2 is a normal
+  secondary path, P3 is cosmetic. If the acceptance criterion already carries a
+  priority such as "EX-2 . P1", keep it.
 - test_level: UI, API, Integration, etc.
 - automation_candidate: "yes" | "no" | "maybe"
 - manual_validation_required: true | false
@@ -56,6 +60,7 @@ Output must be valid JSON:
       "name": "Test name",
       "description": "What is tested",
       "linked_spec": "SPEC-001",
+      "priority": "P0|P1|P2|P3",
       "test_level": "UI|API|Integration",
       "automation_candidate": "yes|no|maybe",
       "manual_validation_required": true|false,

@@ -1,6 +1,6 @@
 {
   "storyId": "unknown",
-  "capturedAt": "2026-12-28T18:26:04.048Z",
+  "capturedAt": "2026-12-28T22:29:42.533Z",
   "requests": [
     {
       "url": "http://127.0.0.1:8901//login.html",
@@ -14,7 +14,7 @@
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": "\"Linux\""
       },
-      "timestamp": 1798482358600
+      "timestamp": 1798496977091
     }
   ],
   "responses": [
@@ -22,12 +22,12 @@
       "url": "http://127.0.0.1:8901//login.html",
       "method": "GET",
       "status": 200,
-      "requestTimestamp": 1798482358600,
-      "responseTimestamp": 1798482358605,
+      "requestTimestamp": 1798496977091,
+      "responseTimestamp": 1798496977096,
       "headers": {
         "content-length": "247",
         "content-type": "text/html",
-        "date": "Mon, 28 Dec 2026 18:25:58 GMT",
+        "date": "Mon, 28 Dec 2026 22:29:37 GMT",
         "last-modified": "Mon, 28 Dec 2026 18:24:04 GMT",
         "server": "SimpleHTTP/0.6 Python/3.10.12"
       }

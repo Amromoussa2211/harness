@@ -858,7 +858,9 @@ def derive_stories(crawl: dict) -> list[dict]:
             "title": (f"The form on {flow.get('page')} works" if kind == "form"
                       else f"The {kind} form on {flow.get('page')} works"),
             "evidence": f"form with fields: {names}",
-            "story": (f"As a visitor I want to submit the {kind} form at "
+            "story": (f"As a visitor I want to submit the form at {flow.get('page')} "
+                      "so that I can complete that step." if kind == "form" else
+                      f"As a visitor I want to submit the {kind} form at "
                       f"{flow.get('page')} so that I can complete that step."),
             "criteria": [
                 f"Every field is present and labelled: {names}",
