@@ -405,6 +405,10 @@ def find_first_pending_stage(stage_order: list[str], stages: dict) -> str | None
                 return name
             # Otherwise, it was intentionally skipped — treat as resolved
             continue
+        if st == "failed" and stages[name].get("failure_recorded"):
+            # A recorded failure is a result the analysis stages work from, not a
+            # reason to stall the run. Without the flag the stage still stops it.
+            continue
         if st == "blocked":
             # If a blocked_reason is recorded, the stage has been resolved as blocked.
             # Allow the workflow to continue past it (user can delete state to retry).
@@ -6465,6 +6469,15 @@ def main() -> None:
 
         if current_status == "failed":
             reason = status["stages"][next_stage].get("failed_reason", "No reason recorded")
+            if next_stage == "execution":
+                # Tests that fail are the input to failure analysis, not the end
+                # of the run: record the failure and carry on to the next stage.
+                print(f"Stage '{next_stage}' failed: {reason} - recorded, continuing.",
+                      file=sys.stderr)
+                status["stages"][next_stage]["failure_recorded"] = True
+                status["overall_status"] = calculate_overall_status(status["stages"])
+                save_stage_status(story_id, status)
+                continue
             print(f"Stage '{next_stage}' failed: {reason}", file=sys.stderr)
             status["overall_status"] = "failed"
             save_stage_status(story_id, status)
