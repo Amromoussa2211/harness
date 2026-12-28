@@ -19,6 +19,8 @@ import os
 import sys
 import time
 import hashlib
+import urllib.request
+import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -100,14 +102,20 @@ try:
         model: str = "gpt-4o-mini"
 
         def __init__(self, api_key: str | None = None, model: str | None = None,
-                     temperature: float = 0.3, timeout_s: float = 60.0) -> None:
+                     temperature: float = 0.3, timeout_s: float = 60.0,
+                     base_url: str | None = None, **kwargs: Any) -> None:
             self.api_key = api_key or os.environ.get("AI_API_KEY") or os.environ.get("OPENAI_API_KEY")
             if not self.api_key:
                 raise ValueError("OpenAI provider requires an API key (AI_API_KEY or OPENAI_API_KEY env var)")
             self.model = model or os.environ.get("AI_MODEL", "gpt-4o-mini")
             self.temperature = float(os.environ.get("AI_TEMPERATURE", temperature))
             self.timeout_s = float(os.environ.get("AI_TIMEOUT_S", timeout_s))
-            self._client = _openai.OpenAI(api_key=self.api_key, timeout=self.timeout_s)
+            # base_url allows any OpenAI-compatible endpoint (OpenRouter, Groq, vLLM, ...)
+            self.base_url = base_url or os.environ.get("AI_BASE_URL", "")
+            client_kwargs: dict[str, Any] = {"api_key": self.api_key, "timeout": self.timeout_s}
+            if self.base_url:
+                client_kwargs["base_url"] = self.base_url
+            self._client = _openai.OpenAI(**client_kwargs)
 
         def chat_completion(self, messages: list[dict], **kwargs: Any) -> dict:
             """Call the OpenAI Chat Completions API."""
@@ -190,11 +198,13 @@ class LocalProvider(LLMProvider):
     name: str = "local"
 
     def __init__(self, base_url: str | None = None, model: str | None = None,
-                 api_key: str | None = None, temperature: float = 0.3) -> None:
+                 api_key: str | None = None, temperature: float = 0.3,
+                 timeout_s: float = 60.0, **kwargs: Any) -> None:
         self.base_url = base_url or os.environ.get("LOCAL_LLM_BASE_URL", "http://localhost:1234/v1")
         self.model = model or os.environ.get("LOCAL_LLM_MODEL", "local-model")
         self.api_key = api_key or os.environ.get("LOCAL_LLM_API_KEY", "")
         self.temperature = float(os.environ.get("AI_TEMPERATURE", temperature))
+        self.timeout_s = float(os.environ.get("AI_TIMEOUT_S", timeout_s))
 
         if not self.base_url.startswith("http"):
             raise ValueError(f"Invalid LOCAL_LLM_BASE_URL: {self.base_url}")
@@ -206,9 +216,6 @@ class LocalProvider(LLMProvider):
 
     def chat_completion(self, messages: list[dict], **kwargs: Any) -> dict:
         """Call a local OpenAI-compatible server via urllib."""
-        import urllib.request
-        import urllib.error
-
         payload = {
             "model": self.model,
             "messages": messages,
@@ -230,7 +237,7 @@ class LocalProvider(LLMProvider):
 
         start = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
                 parsed = json.loads(raw)
                 choice = parsed.get("choices", [{}])[0]
@@ -250,7 +257,7 @@ class LocalProvider(LLMProvider):
                     "finish_reason": choice.get("finish_reason", "unknown"),
                     "duration_ms": duration_ms,
                     "token_usage": token_usage,
-                    "raw_model": self.model,
+                    "raw_model": parsed.get("model") or self.model,
                     "raw_provider": self.name,
                 }
         except urllib.error.HTTPError as e:
@@ -651,6 +658,188 @@ class NoOpProvider(LLMProvider):
         }
 
 
+# ── Fallback chain: OpenRouter free models, then a local model ──────────────
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+
+def fetch_openrouter_free_models(api_key: str = "", timeout_s: float = 15.0,
+                                 limit: int = 6) -> list[dict]:
+    """Ask OpenRouter for its catalogue and return the free models, cheapest first.
+
+    A model counts as free when OpenRouter prices both prompt and completion at
+    zero, or when its id carries the ":free" suffix. Returns a list of
+    {id, name, context_length} dicts. An empty list means the catalogue could
+    not be read; the caller then falls back to the local model.
+    """
+    request = urllib.request.Request(OPENROUTER_MODELS_URL, headers={
+        "Accept": "application/json",
+        "User-Agent": "QA-Harness/1.0",
+    })
+    if api_key:
+        request.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError,
+            json.JSONDecodeError) as exc:
+        print(f"WARNING: could not read the OpenRouter model list: {exc}", file=sys.stderr)
+        return []
+
+    free = []
+    for entry in payload.get("data", []) or []:
+        model_id = str(entry.get("id") or "")
+        if not model_id:
+            continue
+        pricing = entry.get("pricing") or {}
+        def _zero(key: str) -> bool:
+            try:
+                return float(pricing.get(key, "1")) == 0.0
+            except (TypeError, ValueError):
+                return False
+        is_free = model_id.endswith(":free") or (_zero("prompt") and _zero("completion"))
+        if not is_free:
+            continue
+        # Chat models only: a free audio or image model cannot answer these prompts.
+        outputs = (entry.get("architecture") or {}).get("output_modalities") or []
+        if outputs and set(outputs) != {"text"}:
+            continue
+        free.append({
+            "id": model_id,
+            "name": str(entry.get("name") or model_id),
+            "context_length": int(entry.get("context_length") or 0),
+            "json": "response_format" in (entry.get("supported_parameters") or []),
+        })
+    # JSON-mode models first, then the biggest context window: the QA prompts
+    # carry several artifacts and every agent expects structured JSON back.
+    free.sort(key=lambda m: (not m["json"], -m["context_length"], m["id"]))
+    return free[:limit]
+
+
+class FallbackProvider(LLMProvider):
+    """Try a chain of OpenAI-compatible endpoints for every call.
+
+    A model that rate-limits, times out, errors or answers with something that
+    is not JSON is skipped and the next one in the chain answers instead. Every
+    attempt is recorded so a run can say which model actually produced a stage.
+    """
+
+    name = "fallback"
+
+    def __init__(self, endpoints: list[dict], temperature: float = 0.3,
+                 timeout_s: float = 120.0, **kwargs: Any) -> None:
+        self.endpoints = [e for e in endpoints if e.get("base_url") and e.get("model")]
+        self.model = self.endpoints[0]["model"] if self.endpoints else "none"
+        self.temperature = temperature
+        self.timeout_s = timeout_s
+        self.last_model = ""
+        self.attempts: list[dict] = []
+
+    def chat_completion(self, messages: list[dict], **kwargs: Any) -> dict:
+        if not self.endpoints:
+            return {
+                "error": "No model is configured: the chain is empty.",
+                "error_type": "NoModelsConfigured",
+                "token_usage": TokenUsage(),
+            }
+        failures = []
+        for endpoint in self.endpoints:
+            label = endpoint.get("label") or endpoint["base_url"]
+            provider = LocalProvider(
+                base_url=endpoint["base_url"],
+                model=endpoint["model"],
+                api_key=endpoint.get("api_key", ""),
+                temperature=self.temperature,
+                timeout_s=self.timeout_s,
+            )
+            result = provider.chat_completion(messages, **kwargs)
+            error = result.get("error")
+            parsed = None if error else parse_json_response(result.get("content", ""))
+            if not error and parsed is not None:
+                self.last_model = result.get("raw_model") or endpoint["model"]
+                result["raw_model"] = self.last_model
+                result["raw_provider"] = label
+                result["model_attempts"] = failures
+                self.attempts.append({
+                    "model": self.last_model, "label": label,
+                    "ok": True, "skipped": failures,
+                })
+                return result
+            reason = error or "the reply was not JSON"
+            failures.append({"model": endpoint["model"], "label": label, "error": str(reason)[:200]})
+            print(f"WARNING: {label} model {endpoint['model']} failed ({reason}); trying the next model.",
+                  file=sys.stderr)
+
+        self.attempts.append({"model": None, "label": "all", "ok": False, "skipped": failures})
+        return {
+            "error": "Every model in the chain failed: " + "; ".join(
+                f"{f['model']}: {f['error']}" for f in failures)[:800],
+            "error_type": "AllModelsFailed",
+            "token_usage": TokenUsage(),
+            "model_attempts": failures,
+        }
+
+    def embed(self, text: str) -> list[float] | None:
+        return None
+
+
+class OpenRouterProvider(FallbackProvider):
+    """OpenRouter free models in order, then a local OpenAI-compatible model.
+
+    Configuration via environment variables:
+      OPENROUTER_API_KEY     — the OpenRouter key (never read from project.yaml)
+      OPENROUTER_MODELS      — optional comma-separated model ids, in order.
+                               When empty, the free list is fetched from
+                               OpenRouter and ordered by context window.
+      OPENROUTER_MAX_MODELS  — how many free models to try (default 4)
+      LOCAL_LLM_BASE_URL     — last resort when the network or OpenRouter fails
+      LOCAL_LLM_MODEL        — model name for that local server
+    """
+
+    name = "openrouter"
+
+    def __init__(self, api_key: str | None = None, model: str | None = None,
+                 temperature: float = 0.3, timeout_s: float = 120.0,
+                 **kwargs: Any) -> None:
+        key = api_key or os.environ.get("OPENROUTER_API_KEY", "") or os.environ.get("AI_API_KEY", "")
+        pinned = model or os.environ.get("OPENROUTER_MODEL", "")
+        configured = [m.strip() for m in os.environ.get("OPENROUTER_MODELS", "").split(",") if m.strip()]
+        try:
+            max_models = int(os.environ.get("OPENROUTER_MAX_MODELS", "4"))
+        except ValueError:
+            max_models = 4
+
+        if configured:
+            models = configured[:max_models] if max_models > 0 else configured
+        else:
+            discovered = fetch_openrouter_free_models(key, limit=max_models or 4)
+            # The router first: it picks whichever free model is available now.
+            models = ["openrouter/free"] + [m["id"] for m in discovered
+                                            if m["id"] != "openrouter/free"]
+        if pinned and pinned not in models:
+            models.insert(0, pinned)
+
+        endpoints = [{
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": model_id,
+            "api_key": key,
+            "label": "openrouter",
+        } for model_id in models]
+
+        local_base = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+        local_model = os.environ.get("LOCAL_LLM_MODEL", "").strip()
+        if local_base and local_model:
+            endpoints.append({
+                "base_url": local_base,
+                "model": local_model,
+                "api_key": os.environ.get("LOCAL_LLM_API_KEY", ""),
+                "label": "local",
+            })
+
+        super().__init__(endpoints, temperature=temperature, timeout_s=timeout_s)
+        self.name = "openrouter"
+
+
 # ── Provider factory ─────────────────────────────────────────────────────────
 
 def create_provider(provider_name: str | None = None, **kwargs: Any) -> LLMProvider:
@@ -675,6 +864,9 @@ def create_provider(provider_name: str | None = None, **kwargs: Any) -> LLMProvi
     if name == "local":
         return LocalProvider(**kwargs)
 
+    if name in ("openrouter", "fallback"):
+        return OpenRouterProvider(**kwargs)
+
     # Unknown provider — fall back to noop with a warning
     print(f"WARNING: Unknown AI provider '{name}'. Falling back to noop.", file=sys.stderr)
     return NoOpProvider()
@@ -691,6 +883,8 @@ def is_ai_configured() -> bool:
         return bool(os.environ.get("AI_API_KEY") or os.environ.get("OPENAI_API_KEY"))
     if provider_name == "local":
         return bool(os.environ.get("LOCAL_LLM_BASE_URL"))
+    if provider_name == "openrouter":
+        return bool(os.environ.get("OPENROUTER_API_KEY") or os.environ.get("AI_API_KEY"))
     return False
 
 

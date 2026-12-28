@@ -1197,6 +1197,7 @@ def _execute_ai_failure_analysis(stage_name, story_id, story_source, project_con
                                          project_name, project_dir, stage_status)
 
     ai_cfg = build_ai_config(project_config, story_id=story_id, project_name=project_name)
+    execution_type = "SIMULATED" if ai_cfg.provider == "noop" else "REAL_LLM"
 
     shared_state_dir = ROOT / "shared-state" / story_id
     shared_state_dir.mkdir(parents=True, exist_ok=True)
@@ -4057,6 +4058,8 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         level = sc.get("level", "E2E")
         desc = sc.get("desc", sname)
         safe_name = _re.sub(r"[^\w\s-]", "", sname).strip()[:60]
+        if safe_name.lower() in ("", "yes", "no", "manual", "automated", "automated playwright"):
+            safe_name = _re.sub(r"[^\w\s-]", "", desc or sid).strip()[:60] or sid
         test_blocks.append({
             "type": "api" if level and "API" in level else "e2e",
             "name": safe_name,
@@ -4162,7 +4165,7 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "",
         "const { test: pw_test, expect } = require('@playwright/test');",
         "",
-        "pw_test.step('setup network capture', async ({ context }) => {",
+        "pw_test.beforeEach(async ({ context }) => {",
         "  if (NETWORK_CAPTURE_ENABLED) global.__networkCapture = setupNetworkCapture(context);",
         "});",
         "",
@@ -4181,22 +4184,23 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         ])
         if is_api:
             lines.extend([
-                f"pw_test(f'API: {safe_name}', async () => {{",
+                f"pw_test('API: {safe_name}', async () => {{",
                 f"  // TODO: Replace with actual API endpoint and request data",
                 f"  throw new Error('API test placeholder — endpoint not specified');",
                 "});",
             ])
         else:
-            if has_selectors:
-                # Generate story-driven test code based on story type
-                story_name_lower = story_id.lower()
-                desc_text = " ".join([b["desc"] for b in test_blocks]).lower()
-                is_login = any(kw in desc_text for kw in ["login", "sign in", "log in", "password", "email"]) or "login" in story_name_lower
+            story_name_lower = story_id.lower()
+            desc_text = " ".join([b["desc"] for b in test_blocks]).lower()
+            is_login = has_selectors and (
+                any(kw in desc_text for kw in ["login", "sign in", "log in", "password", "email"])
+                or "login" in story_name_lower
+            )
 
-                if is_login:
-                    # Login flow test
-                    lines.extend([
-                        f"pw_test(f'E2E: {safe_name}', async ({ page }) => {{",
+            if is_login:
+                # Login flow test
+                lines.extend([
+                    f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
                     f"  await page.goto(BASE_URL + '/login.html');",
                     f"  await expect(page).toHaveTitle(/Demo App/);",
                     f"",
@@ -4221,20 +4225,24 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                     f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
                     f"",
                     f"  console.log('Test {sid}: PASSED — user logged in successfully');",
-                    f"}})",
+                    f"}});",
                     f"",
                 ])
             else:
-                # Homepage/generic test — navigate to base URL and verify loads
+                # Generic page test — navigate to the base URL and verify it loads.
+                # Every E2E scenario gets a runnable test; no scenario is left without one.
                 lines.extend([
-                    f"pw_test(f'E2E: {safe_name}', async ({ page }) => {{",
-                    f"  await page.goto(BASE_URL);",
-                    f"  // Verify page loaded",
-                    f"  await expect(page).toHaveTitle(/[\\w\\s]/);",
+                    f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
+                    f"  const response = await page.goto(BASE_URL);",
+                    f"  // Verify the page answered and rendered",
+                    f"  if (response) {{",
+                    f"    console.log('HTTP status:', response.status());",
+                    f"  }}",
                     f"  await expect(page.locator('body')).toBeVisible();",
+                    f"  await expect(page).toHaveTitle(/[\\w\\s]/);",
                     f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
                     f"  console.log('Test {sid}: PASSED — page loaded successfully');",
-                    "});",
+                    f"}});",
                     f"",
                 ])
 
@@ -4695,16 +4703,22 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         scenarios = []
         if not design_text:
             return scenarios
+        levels = ("E2E", "UI", "API", "UNIT", "INTEGRATION", "ACCESSIBILITY", "PERFORMANCE")
         for line in design_text.splitlines():
             if line.startswith("| TC-") or line.startswith("| SC-"):
                 parts = [p.strip() for p in line.split("|")]
                 if len(parts) >= 6:
+                    cells = parts[1:-1]
+                    level = next((c for c in cells if c.upper() in levels), "")
+                    automation = next((c for c in cells
+                                       if c.lower() in ("automated (playwright)", "automated",
+                                                        "manual", "yes", "no", "maybe")), "")
                     scenarios.append({
                         "id": parts[1],
                         "name": parts[2],
                         "desc": parts[3],
-                        "level": parts[4],
-                        "automation": parts[5],
+                        "level": level or (parts[4] if len(parts) > 4 else ""),
+                        "automation": automation or (parts[5] if len(parts) > 5 else ""),
                     })
         return scenarios
 

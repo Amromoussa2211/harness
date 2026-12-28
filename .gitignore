@@ -21,3 +21,12 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
+
+# QA Harness UI — local state, never committed
+ui/settings.json
+runs/
+projects/ui-*/
+ui/workspace/node_modules/
+ui/workspace/screenshots/
+ui/workspace/test-results/
+ui/workspace/playwright-report/
