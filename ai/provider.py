@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 import hashlib
 import urllib.request
@@ -183,6 +184,32 @@ except ImportError:
             raise RuntimeError("openai package is not installed.")
 
 
+def fetch_with_deadline(req: urllib.request.Request, timeout_s: float) -> str:
+    """urlopen with a hard wall-clock deadline.
+
+    A socket timeout bounds each read, not the whole call, so a model that
+    trickles tokens can hold a stage open for minutes. The request runs in a
+    worker and the caller stops waiting when the deadline passes.
+    """
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                box["body"] = resp.read().decode("utf-8", errors="replace")
+        except BaseException as exc:  # noqa: BLE001 - re-raised for the caller
+            box["error"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        raise TimeoutError(f"no answer within {timeout_s:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return str(box.get("body", ""))
+
+
 # ── Local / OpenAI-compatible Provider ──────────────────────────────────────
 
 class LocalProvider(LLMProvider):
@@ -237,8 +264,8 @@ class LocalProvider(LLMProvider):
 
         start = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
+            raw = fetch_with_deadline(req, self.timeout_s)
+            if True:
                 parsed = json.loads(raw)
                 choice = parsed.get("choices", [{}])[0]
                 content = choice.get("message", {}).get("content", "{}")
@@ -266,6 +293,14 @@ class LocalProvider(LLMProvider):
             return {
                 "error": f"HTTP {e.code}: {body[:500]}",
                 "error_type": "HTTPError",
+                "duration_ms": duration_ms,
+                "token_usage": TokenUsage(),
+            }
+        except TimeoutError as e:
+            duration_ms = (time.time() - start) * 1000
+            return {
+                "error": f"Timed out: {e}",
+                "error_type": "Timeout",
                 "duration_ms": duration_ms,
                 "token_usage": TokenUsage(),
             }
