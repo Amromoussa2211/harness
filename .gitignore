@@ -34,3 +34,6 @@ ui/workspace/playwright-report/
 # OpenRouter key for local runs — never committed
 ui/openrouter.key
 ui/integrations.json*
+ui/projects.json*
+ui/.credential-key
+ui/workspace/.auth/

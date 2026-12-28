@@ -44,6 +44,13 @@
           <p class="hint">The harness fetches the page first and writes the story from what is really there.</p>
         </div>
 
+        <div class="field">
+          <label for="projectSelect">Project <span class="opt">optional</span></label>
+          <select id="projectSelect"><option value="">No project — ad-hoc run</option></select>
+          <p class="hint" id="projectHint">A project carries the site's base URL and its test credentials,
+            so a run behind a login can sign in before the tests.</p>
+        </div>
+
         <div class="field" data-kind="story" hidden>
           <label for="titleInput">Title <span class="opt">optional</span></label>
           <input id="titleInput" name="title" type="text" placeholder="Checkout — guest order">
@@ -228,6 +235,46 @@
       <div class="segmented" id="activeSwitch"></div>
     </div>
     <p class="form-error" id="intError" hidden></p>
+  </section>
+
+  <section class="integrations" id="projectsPanel">
+    <div class="drawer-head">
+      <h2>Projects</h2>
+      <span class="int-summary" id="projSummary">none yet</span>
+    </div>
+    <p class="drawer-note">
+      A project is one site under test: its name, its base URL and, if the site sits behind a
+      login, the test account it should sign in with. Credentials are encrypted before they
+      are written to disk, never sent back to this page, and deleting the project deletes them.
+    </p>
+
+    <div id="projectList" class="project-list"></div>
+
+    <div class="integration" data-provider="new-project">
+      <div class="integration-head">
+        <span class="int-name" id="projectFormTitle">Add a project</span>
+      </div>
+      <div class="field">
+        <label for="projName">Name</label>
+        <input id="projName" type="text" placeholder="Acme store" spellcheck="false">
+        <label for="projBase">Base URL</label>
+        <input id="projBase" type="text" placeholder="https://staging.acme.test" spellcheck="false">
+        <label for="projUser">Test username <span class="opt">optional</span></label>
+        <input id="projUser" type="text" placeholder="qa@acme.test" spellcheck="false">
+        <label for="projSecret">Test password or token <span class="opt">optional</span></label>
+        <input id="projSecret" type="password" placeholder="stored encrypted" spellcheck="false">
+        <label for="projAuth">Send it as</label>
+        <select id="projAuth">
+          <option value="password">Password, typed into the login form</option>
+          <option value="token">Bearer token on every request</option>
+        </select>
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="projSave">Save project</button>
+        <button class="ghost small" type="button" id="projReset" hidden>Cancel edit</button>
+      </div>
+    </div>
+    <p class="form-error" id="projError" hidden></p>
   </section>
 </aside>
 

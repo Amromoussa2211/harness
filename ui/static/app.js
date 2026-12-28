@@ -4,6 +4,9 @@ const state = {
   health: null,
   settings: null,
   integrations: null,
+  projects: null,
+  projectId: '',
+  editingProject: null,
   ticket: null,
   runs: [],
   current: null,
@@ -49,9 +52,11 @@ async function boot() {
   }
   state.integrations = (state.health && state.health.integrations)
     || await api('/api/integrations').catch(() => null);
+  state.projects = await api('/api/projects').catch(() => null);
   renderHealth();
   renderSettings();
   renderIntegrations();
+  renderProjects();
   renderTicketTab();
   renderDevices();
   await loadRuns();
@@ -96,6 +101,11 @@ function wire() {
   $('#clickupRevoke').addEventListener('click', () => revokeIntegration('clickup'));
   $('#jiraRevoke').addEventListener('click', () => revokeIntegration('jira'));
   $('#fetchTicketBtn').addEventListener('click', fetchTicket);
+  $('#projSave').addEventListener('click', saveProject);
+  $('#projReset').addEventListener('click', () => resetProjectForm());
+  $('#projectSelect').addEventListener('change', () => {
+    state.projectId = $('#projectSelect').value;
+  });
   $('#deviceSelect').addEventListener('change', () => {
     state.device = $('#deviceSelect').value;
     renderDevices();
@@ -302,6 +312,116 @@ async function setActiveProvider(provider) {
   }
 }
 
+function projectError(message) {
+  const error = $('#projError');
+  if (!error) return;
+  error.textContent = message || '';
+  error.hidden = !message;
+}
+
+function renderProjects() {
+  const data = state.projects || { projects: [], active: '', encryption: '' };
+  const projects = data.projects || [];
+  const select = $('#projectSelect');
+  if (select) {
+    select.innerHTML = '<option value="">No project — ad-hoc run</option>'
+      + projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    select.value = state.projectId || data.active || '';
+    state.projectId = select.value;
+  }
+  const list = $('#projectList');
+  if (list) {
+    list.innerHTML = projects.length ? projects.map((p) => `
+      <div class="project-row ${data.active === p.id ? 'active' : ''}">
+        <div class="project-main">
+          <span class="project-name">${esc(p.name)}</span>
+          <span class="project-url">${esc(p.base_url || 'no base URL')}</span>
+          <span class="project-badges">
+            <span class="chip ${p.has_credentials ? 'ok' : 'muted'}"><span class="dot"></span>${
+              p.has_credentials ? 'credentials saved' : 'no credentials'}</span>
+            ${p.needs_login ? '<span class="chip warn"><span class="dot"></span>login required</span>' : ''}
+          </span>
+        </div>
+        <div class="project-actions">
+          <button class="ghost small" data-use="${esc(p.id)}">${data.active === p.id ? 'in use' : 'use'}</button>
+          <button class="ghost small" data-edit="${esc(p.id)}">edit</button>
+          <button class="ghost small" data-del="${esc(p.id)}">delete</button>
+        </div>
+      </div>`).join('') : '<p class="hint">No projects yet. A run without one works, it just has no saved login.</p>';
+    $$('#projectList [data-use]').forEach((b) => b.addEventListener('click', () => setActiveProject(b.dataset.use)));
+    $$('#projectList [data-del]').forEach((b) => b.addEventListener('click', () => deleteProject(b.dataset.del)));
+    $$('#projectList [data-edit]').forEach((b) => b.addEventListener('click', () => editProject(b.dataset.edit)));
+  }
+  $('#projSummary').textContent = projects.length
+    ? `${projects.length} project${projects.length === 1 ? '' : 's'} · encrypted with ${data.encryption || 'unknown'}`
+    : 'none yet';
+}
+
+function resetProjectForm() {
+  state.editingProject = null;
+  $('#projName').value = '';
+  $('#projBase').value = '';
+  $('#projUser').value = '';
+  $('#projSecret').value = '';
+  $('#projAuth').value = 'password';
+  $('#projectFormTitle').textContent = 'Add a project';
+  $('#projReset').hidden = true;
+  projectError('');
+}
+
+function editProject(id) {
+  const project = ((state.projects || {}).projects || []).find((p) => p.id === id);
+  if (!project) return;
+  state.editingProject = id;
+  $('#projName').value = project.name || '';
+  $('#projBase').value = project.base_url || '';
+  $('#projUser').value = '';
+  $('#projSecret').value = '';
+  $('#projAuth').value = project.auth || 'password';
+  $('#projectFormTitle').textContent = `Edit ${project.name}`;
+  $('#projReset').hidden = false;
+  projectError('');
+}
+
+async function saveProject() {
+  projectError('');
+  const payload = {
+    name: $('#projName').value.trim(),
+    base_url: $('#projBase').value.trim(),
+    username: $('#projUser').value.trim(),
+    secret: $('#projSecret').value,
+    auth: $('#projAuth').value,
+  };
+  if (state.editingProject) payload.id = state.editingProject;
+  try {
+    state.projects = await api('/api/projects/create', { method: 'POST', body: JSON.stringify(payload) });
+    resetProjectForm();
+    renderProjects();
+  } catch (error) {
+    projectError(error.message);
+  }
+}
+
+async function deleteProject(id) {
+  if (!confirm('Delete this project? Its saved credentials are deleted with it.')) return;
+  try {
+    state.projects = await api('/api/projects/delete', { method: 'POST', body: JSON.stringify({ id }) });
+    renderProjects();
+  } catch (error) {
+    projectError(error.message);
+  }
+}
+
+async function setActiveProject(id) {
+  try {
+    state.projects = await api('/api/projects/active', { method: 'POST', body: JSON.stringify({ id }) });
+    state.projectId = (state.projects || {}).active || '';
+    renderProjects();
+  } catch (error) {
+    projectError(error.message);
+  }
+}
+
 function renderDevices() {
   const settings = state.settings || {};
   const devices = settings.devices || [{ id: 'desktop', label: 'Desktop (1280x720)' }];
@@ -473,7 +593,8 @@ async function startRun(event) {
   const error = $('#formError');
   error.hidden = true;
   const payload = { kind: state.kind, mode: state.mode,
-    device: state.device, platform: state.platform };
+    device: state.device, platform: state.platform,
+    project_id: $('#projectSelect') ? $('#projectSelect').value : '' };
 
   if (state.kind === 'ticket') {
     payload.provider = $('#ticketProvider').value;
@@ -582,6 +703,14 @@ function renderRun() {
     providerText = provider.model || 'custom endpoint';
   }
 
+  const project = run.project_ref || null;
+  const login = run.login || null;
+  const loginNotice = login && login.reason
+    ? `<div class="notice ${login.ok ? 'ok' : 'warn'}">Sign-in: ${esc(login.reason)}</div>`
+    : (run.needs_login && !(project && project.secret)
+      ? `<div class="notice warn">This site has a login form and the run has no credentials for it,
+         so anything behind the login is out of reach. Add the project's test credentials and run again.</div>`
+      : '');
   const notice = provider.reason === 'no_key'
     ? `<div class="notice">No OpenRouter key yet — this run used the built-in noop model.
          Add the key in Settings (or drop it in <code>ui/openrouter.key</code>) and run again.</div>`
@@ -609,6 +738,7 @@ function renderRun() {
         <span class="pill" title="${esc(providerText)}">${esc(providerText)}</span>
         ${run.input && run.input.ticket ? `<span class="pill ticket" title="${esc(run.input.ticket.title || '')}">${
           esc((run.input.ticket.provider === 'jira' ? 'Jira' : 'ClickUp') + ' ' + run.input.ticket.id)}</span>` : ''}
+        ${project ? `<span class="pill ticket">${esc(project.name)}</span>` : ''}
         ${integrationPills(run)}
         ${run.input && run.input.device && run.input.device !== 'desktop'
           ? `<span class="pill">${esc(((state.settings && state.settings.devices) || [])
@@ -617,6 +747,7 @@ function renderRun() {
         <span class="pill">${esc(run.stages.filter((s) => s.status === 'completed').length)}/${esc(run.stages.length || 14)} stages</span>
       </div>
       ${notice}
+      ${loginNotice}
     </header>`);
 
   if (run.intake) parts.push(renderIntake(run));

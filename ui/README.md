@@ -173,6 +173,30 @@ file disconnects both trackers.
 Two environment variables exist only as test seams, so the flow can be walked against a
 local stub: `CLICKUP_API_BASE` and `JIRA_API_BASE`.
 
+## Projects and test credentials
+
+A **project** is one site under test: a name, a base URL and, when the site sits behind a
+login, the test account the run should sign in with. Create one in **Settings → Projects**,
+then pick it in the new-run form; the base URL fills itself in and the run signs in before
+the generated tests execute.
+
+- Credentials are encrypted before they touch the disk. The key lives in
+  `ui/.credential-key` (32 random bytes, created on first use, git-ignored). With the
+  `cryptography` package installed the stored value is a Fernet token; without it the same
+  value is sealed with an HMAC-SHA256 keystream and an HMAC tag, so it is still
+  confidential and tamper-evident but hand-rolled. The panel says which one is in use.
+- The page never gets the secret back: it learns only that credentials are saved and a
+  shortened username hint.
+- Deleting a project deletes its credentials with it.
+- The sign-in itself is a real Playwright session (`ui/workspace/login.js`): it opens the
+  base URL, finds the password field, fills the account, submits, and saves the session as
+  a storage state that the test run reuses. The run view says whether the sign-in worked,
+  and if the site shows a login form while the project has no credentials, the run says so
+  instead of stalling at the login screen.
+
+`ui/projects.json` holds the projects, git-ignored; `ui/workspace/.auth/` holds the saved
+sessions, also git-ignored. Both are recreated as needed.
+
 ## Files
 
 ```
@@ -184,6 +208,8 @@ ui/
   workspace/                Playwright target project (npm install once)
   settings.json             written by the app, git-ignored
   integrations.json         tracker tokens, git-ignored, never sent to the page
+  projects.json             sites under test, credentials encrypted, git-ignored
+  .credential-key           the key those credentials are sealed with, git-ignored
 runs/<run-id>/run.json      run state and log, git-ignored
 projects/ui-<run>/          project.yaml + story for the run, git-ignored
 shared-state/<story>/       the harness's own artifacts
@@ -204,6 +230,10 @@ shared-state/<story>/       the harness's own artifacts
 | GET | `/api/runs/<id>/download` | zip of every artifact |
 | POST | `/api/runs/<id>/continue` | continue past a failed site intake |
 | POST | `/api/runs/<id>/stop` | stop a run |
+| GET | `/api/projects` | projects, which one is in use, which encryption is in play |
+| POST | `/api/projects/create` | `{name, base_url, username, secret, auth}` — secrets are encrypted |
+| POST | `/api/projects/delete` | `{id}` — deletes the project and its credentials |
+| POST | `/api/projects/active` | `{id}` — which project a run uses |
 | GET | `/api/integrations` | which trackers are connected, which one runs use |
 | POST | `/api/integrations/clickup` | `{token}` — check it, then store it |
 | POST | `/api/integrations/jira` | `{site, email, token}` — check, then store |

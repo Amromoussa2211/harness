@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -155,11 +157,31 @@ def chrome_path() -> str:
     return ""
 
 
-def harness_env(settings: dict) -> dict:
+def harness_env(settings: dict, project: dict | None = None) -> dict:
     """Environment for qa-run: one provider setting, mapped to the harness env."""
     env = os.environ.copy()
     provider = (settings.get("provider") or "openrouter").lower()
     env["AI_ENABLED"] = "true"
+    if project:
+        if project.get("base_url"):
+            env["QA_BASE_URL"] = project["base_url"]
+        if project.get("secret"):
+            try:
+                secret = decrypt_secret(project["secret"])
+            except (ValueError, KeyError):
+                secret = ""
+            if secret:
+                if project.get("auth") == "token":
+                    env["QA_AUTH_TOKEN"] = secret
+                else:
+                    env["QA_LOGIN_PASSWORD"] = secret
+        if project.get("username"):
+            env["QA_LOGIN_USERNAME"] = project["username"]
+    state_file = WORKSPACE_DIR / ".auth" / "state.json"
+    if state_file.exists():
+        env["QA_STORAGE_STATE"] = str(state_file)
+    else:
+        env.pop("QA_STORAGE_STATE", None)
     env["AI_TEMPERATURE"] = str(settings.get("temperature", 0.3))
     env["AI_TIMEOUT_S"] = "180"
     if chrome_path():
@@ -473,6 +495,165 @@ def fetch_site(url: str, timeout: int = 20, user_agent: str = "") -> dict:
         result["ok"] = False
         result["error"] = "The site answered, but there was no title and no heading on the page."
     return result
+
+
+# ── projects: one site under test, with optional test credentials ───────────
+#
+# Credentials are encrypted before they touch the disk. The key lives in
+# ui/.credential-key (git-ignored, 32 random bytes, written once). With
+# `cryptography` installed the file is a real Fernet token; without it the same
+# plaintext is sealed with an HMAC-SHA256 keystream and an HMAC tag, which is
+# still confidential and tamper-evident but hand-rolled. The UI says which one
+# is in use rather than pretending they are the same.
+
+PROJECTS_PATH = UI_DIR / "projects.json"
+CREDENTIAL_KEY_FILE = UI_DIR / ".credential-key"
+
+
+def credential_key() -> bytes:
+    if CREDENTIAL_KEY_FILE.exists():
+        raw = CREDENTIAL_KEY_FILE.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+    key = secrets.token_bytes(32)
+    CREDENTIAL_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CREDENTIAL_KEY_FILE.write_bytes(key)
+    try:
+        os.chmod(CREDENTIAL_KEY_FILE, 0o600)
+    except OSError:
+        pass
+    return key
+
+
+def _subkeys() -> tuple[bytes, bytes]:
+    key = credential_key()
+    return (hmac.new(key, b"encrypt", hashlib.sha256).digest(),
+            hmac.new(key, b"authenticate", hashlib.sha256).digest())
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+        counter += 1
+    return out[:length]
+
+
+def encryption_scheme() -> str:
+    try:
+        import cryptography  # noqa: F401
+        return "fernet"
+    except ImportError:
+        return "hmac-ctr"
+
+
+def encrypt_secret(plain: str) -> dict:
+    if not plain:
+        return {}
+    if encryption_scheme() == "fernet":
+        from cryptography.fernet import Fernet
+        import base64
+        token = Fernet(base64.urlsafe_b64encode(credential_key())).encrypt(plain.encode())
+        return {"scheme": "fernet", "blob": token.decode()}
+    enc_key, mac_key = _subkeys()
+    nonce = secrets.token_bytes(16)
+    data = plain.encode()
+    cipher = bytes(a ^ b for a, b in zip(data, _keystream(enc_key, nonce, len(data))))
+    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    return {"scheme": "hmac-ctr", "nonce": nonce.hex(), "blob": cipher.hex(),
+            "tag": tag.hex()}
+
+
+def decrypt_secret(sealed: dict) -> str:
+    if not sealed:
+        return ""
+    if sealed.get("scheme") == "fernet":
+        from cryptography.fernet import Fernet
+        import base64
+        return Fernet(base64.urlsafe_b64encode(credential_key())).decrypt(
+            sealed["blob"].encode()).decode()
+    enc_key, mac_key = _subkeys()
+    nonce = bytes.fromhex(sealed.get("nonce", ""))
+    cipher = bytes.fromhex(sealed.get("blob", ""))
+    expected = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, bytes.fromhex(sealed.get("tag", ""))):
+        raise ValueError("the stored credential failed its integrity check")
+    return bytes(a ^ b for a, b in zip(cipher, _keystream(enc_key, nonce, len(cipher)))).decode()
+
+
+def load_projects() -> dict:
+    data = read_json(PROJECTS_PATH, {}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("projects", [])
+    data.setdefault("active", "")
+    return data
+
+
+def save_projects(data: dict) -> None:
+    write_json(PROJECTS_PATH, data)
+    try:
+        os.chmod(PROJECTS_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def attempt_login(project: dict) -> dict:
+    """Sign in once with the project's credentials and keep the session."""
+    if not project or not project.get("secret"):
+        return {}
+    node = shutil.which("node")
+    script = WORKSPACE_DIR / "login.js"
+    if not node or not script.exists():
+        return {"ok": False, "reason": "node or ui/workspace/login.js is missing",
+                "at": now_iso()}
+    env = harness_env(load_settings(), project)
+    env["QA_AUTH_DIR"] = str(WORKSPACE_DIR / ".auth")
+    try:
+        proc = subprocess.run([node, str(script)], cwd=str(WORKSPACE_DIR), env=env,
+                              capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "the sign-in did not finish within 120 seconds",
+                "at": now_iso()}
+    lines = (proc.stdout or "").strip().splitlines()
+    try:
+        result = json.loads(lines[-1]) if lines else {}
+    except json.JSONDecodeError:
+        result = {"ok": False, "reason": (proc.stderr or "no output from login.js").strip()[:200]}
+    result.setdefault("ok", False)
+    result["at"] = now_iso()
+    return result
+
+
+def projects_view() -> dict:
+    data = load_projects()
+    items = []
+    for project in data.get("projects", []):
+        sealed = project.get("secret") or {}
+        items.append({
+            "id": project.get("id"),
+            "name": project.get("name"),
+            "base_url": project.get("base_url", ""),
+            "auth": project.get("auth", "none"),
+            "has_credentials": bool(sealed),
+            "username_hint": project.get("username_hint", ""),
+            "created_at": project.get("created_at", ""),
+            "needs_login": bool(project.get("needs_login")),
+        })
+    active = data.get("active") or ""
+    if active and not any(item["id"] == active for item in items):
+        active = ""
+    return {"projects": items, "active": active,
+            "encryption": encryption_scheme(),
+            "store": str(PROJECTS_PATH.relative_to(ROOT))}
+
+
+def project_by_id(project_id: str) -> dict | None:
+    for project in load_projects().get("projects", []):
+        if project.get("id") == project_id:
+            return project
+    return None
 
 
 # ── integrations (ClickUp, Jira) ─────────────────────────────────────────────
@@ -1074,6 +1255,10 @@ class Run:
             "mode": mode,
             "provider": provider_snapshot(settings),
             "integrations": integrations_view(),
+            "project_ref": ({key: value for key, value in
+                             (project_by_id(data.get("project_id") or "") or {}).items()
+                             if key != "secret"}
+                            if data.get("project_id") else None),
             "chain": resolve_chain(settings),
             "project": "ui-" + slugify(data.get("url") or data.get("title") or run_id, run_id)
                        + "-" + suffix,
@@ -1151,6 +1336,18 @@ class Run:
                                            preset["user_agent"])
                         self.state["crawl"] = crawl
                         self.state["stories"] = derive_stories(crawl)
+                        self.state["needs_login"] = any(
+                            "password" in str(field).lower()
+                            for flow in crawl.get("flows", [])
+                            for field in (flow.get("fields") or []))
+                        project = project_by_id(
+                            (self.state.get("input") or {}).get("project_id") or "")
+                        if project and self.state["needs_login"]:
+                            store = load_projects()
+                            for item in store["projects"]:
+                                if item.get("id") == project["id"]:
+                                    item["needs_login"] = True
+                            save_projects(store)
                         self.log(f"Explored {len(crawl['pages'])} pages · "
                                  f"derived {len(self.state['stories'])} stories with priorities")
                         self.save()
@@ -1178,6 +1375,14 @@ class Run:
         if self.state["status"] == "awaiting_confirmation":
             self.state["error"] = ""
         self.write_inputs()
+        project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
+        if project and project.get("secret"):
+            self.log("Signing in with the project's saved credentials")
+            login = attempt_login(project)
+            self.state["login"] = login
+            self.log("Sign-in: " + ("worked - " if login.get("ok") else "failed - ")
+                     + str(login.get("reason", "")))
+            self.save()
         self.set_status("running")
         self.log(f"Story {self.state['story_id']} · mode {self.state['mode']}")
         stages = workflow_stages()
@@ -1208,8 +1413,9 @@ class Run:
         cmd = [sys.executable, "qa-run", rel, "--mode", self.state["mode"]]
         settings = load_settings()
         try:
+            project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
             proc = subprocess.run(
-                cmd, cwd=str(ROOT), env=harness_env(settings),
+                cmd, cwd=str(ROOT), env=harness_env(settings, project),
                 capture_output=True, text=True, timeout=900,
             )
         except subprocess.TimeoutExpired:
@@ -1436,6 +1642,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"devices": [{"id": k, "label": v["label"]}
                                             for k, v in DEVICES.items()],
                                 "native": adb_status()})
+            elif path == "/api/projects":
+                self.send_json(projects_view())
             elif path == "/api/integrations":
                 self.send_json(integrations_view())
             elif path == "/api/ticket":
@@ -1459,6 +1667,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.create_run()
             elif path == "/api/settings":
                 self.update_settings()
+            elif path.startswith("/api/projects/"):
+                self.handle_project_post(path)
             elif path.startswith("/api/integrations/"):
                 self.handle_integration_post(path)
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
@@ -1536,6 +1746,74 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    # -- projects ------------------------------------------------------------
+    def handle_project_post(self, path: str) -> None:
+        action = path.rsplit("/", 1)[-1]
+        data = self.body_json()
+        store = load_projects()
+
+        if action == "create":
+            name = (data.get("name") or "").strip()
+            base_url = (data.get("base_url") or "").strip()
+            if not name:
+                self.send_json({"error": "Give the project a name."}, 400)
+                return
+            if base_url and not re.match(r"^https?://", base_url, re.I):
+                self.send_json({"error": "The base URL needs http:// or https://."}, 400)
+                return
+            username = (data.get("username") or "").strip()
+            secret = (data.get("secret") or "").strip()
+            auth = data.get("auth") if data.get("auth") in ("password", "token") else "password"
+            project_id = data.get("id") or ("proj-" + secrets.token_hex(4))
+            existing = project_by_id(project_id) or {}
+            entry = {
+                "id": project_id,
+                "name": name,
+                "base_url": base_url,
+                "auth": auth,
+                "username_hint": ((username[:3] + "\u2026" + username[-2:])
+                                  if len(username) > 5 else ("set" if username else "")),
+                "created_at": existing.get("created_at") or now_iso(),
+                "needs_login": bool(data.get("needs_login", existing.get("needs_login", False))),
+            }
+            sealed = existing.get("secret") or {}
+            if secret:
+                sealed = encrypt_secret(secret)
+            if username:
+                entry["username"] = username
+            elif existing.get("username"):
+                entry["username"] = existing["username"]
+            entry["secret"] = sealed
+            others = [item for item in store["projects"] if item.get("id") != project_id]
+            store["projects"] = others + [entry]
+            if not store.get("active"):
+                store["active"] = project_id
+            save_projects(store)
+            self.send_json(projects_view())
+            return
+
+        if action == "delete":
+            project_id = (data.get("id") or "").strip()
+            store["projects"] = [item for item in store["projects"]
+                                 if item.get("id") != project_id]
+            if store.get("active") == project_id:
+                store["active"] = store["projects"][0]["id"] if store["projects"] else ""
+            save_projects(store)
+            self.send_json(projects_view())
+            return
+
+        if action == "active":
+            project_id = (data.get("id") or "").strip()
+            if project_id and not project_by_id(project_id):
+                self.send_json({"error": "No such project."}, 404)
+                return
+            store["active"] = project_id
+            save_projects(store)
+            self.send_json(projects_view())
+            return
+
+        self.send_json({"error": "not found"}, 404)
 
     # -- integrations --------------------------------------------------------
     def handle_ticket_get(self, parsed) -> None:
@@ -1617,6 +1895,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body_json()
         kind = data.get("kind") if data.get("kind") in ("url", "story", "ticket") else "url"
         mode = "ai" if data.get("mode") == "ai" else "deterministic"
+        project_id = (data.get("project_id") or "").strip()
+        project = project_by_id(project_id) if project_id else None
         device = data.get("device") if data.get("device") in DEVICES else "desktop"
         platform = "android" if data.get("platform") == "android" else "web"
         if platform == "android":
@@ -1625,6 +1905,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": native["reason"]}, 400)
                 return
         url = (data.get("url") or "").strip()
+        if project and project.get("base_url") and not url:
+            # A project knows its own site: pick it and the base URL comes along.
+            url = project["base_url"]
+            if kind == "url":
+                data["url"] = url
         story = (data.get("story") or "").strip()
         title = (data.get("title") or "").strip()
         acceptance = (data.get("acceptance") or "").strip()
@@ -1671,6 +1956,7 @@ class Handler(BaseHTTPRequestHandler):
             "ticket": ticket,
             "device": device,
             "platform": platform,
+            "project_id": project_id,
         }, mode, settings)
         with RUNS_LOCK:
             RUNS[run_id] = run

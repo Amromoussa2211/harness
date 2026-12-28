@@ -29,6 +29,7 @@ module.exports = defineConfig({
     ...preset,
     baseURL: process.env.BASE_URL || 'http://localhost:8080',
     headless: true,
+    storageState: process.env.QA_STORAGE_STATE || undefined,
     channel: process.env.PW_CHANNEL || undefined,
     ignoreHTTPSErrors: true,
     screenshot: 'only-on-failure',
