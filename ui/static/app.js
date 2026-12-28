@@ -531,7 +531,7 @@ async function selectRun(id) {
 function poll() {
   clearInterval(state.pollTimer);
   const status = state.currentRun?.status;
-  if (!['queued', 'intake', 'running'].includes(status)) return;
+  if (!['queued', 'intake', 'exploring', 'running'].includes(status)) return;
   state.pollTimer = setInterval(async () => {
     if (!state.current) return;
     try {
@@ -540,7 +540,7 @@ function poll() {
       return;
     }
     renderRun();
-    if (!['queued', 'intake', 'running'].includes(state.currentRun.status)) {
+    if (!['queued', 'intake', 'exploring', 'running'].includes(state.currentRun.status)) {
       clearInterval(state.pollTimer);
       loadRuns();
     }
@@ -551,7 +551,7 @@ function poll() {
 
 function statusWord(status) {
   return ({
-    queued: 'queued', intake: 'reading site', running: 'running',
+    queued: 'queued', intake: 'reading site', exploring: 'exploring the site', running: 'running',
     awaiting_confirmation: 'waiting on you', done: 'done', stopped: 'stopped',
     failed: 'failed', completed: 'completed', blocked: 'blocked',
     skipped: 'skipped', pending: 'pending', in_progress: 'running',
@@ -620,6 +620,7 @@ function renderRun() {
     </header>`);
 
   if (run.intake) parts.push(renderIntake(run));
+  if (run.crawl) parts.push(renderExploration(run));
   if (run.stages?.length) parts.push(renderStages(run));
   if (run.final_report) parts.push(renderReport(run));
   if (run.log?.length) parts.push(`
@@ -686,6 +687,45 @@ function renderIntake(run) {
           ? '<div class="intake-actions"><button class="primary" id="continueBtn" style="width:auto">Continue anyway</button></div>'
           : ''}
       `}
+    </section>`;
+}
+
+function renderExploration(run) {
+  const crawl = run.crawl || {};
+  const stories = run.stories || [];
+  const pages = crawl.pages || [];
+  const rows = pages.map((page) => `
+    <tr>
+      <td class="mono">${esc(String(page.status ?? ''))}</td>
+      <td><span class="page-url">${esc(page.url || '')}</span></td>
+      <td>${esc(page.title || '(no title)')}</td>
+      <td class="num">${esc(String(page.forms ?? 0))}</td>
+      <td class="num">${esc(String(page.links ?? 0))}</td>
+    </tr>`).join('');
+  const cards = stories.map((story) => `
+    <article class="story">
+      <div class="story-head">
+        <span class="story-id">${esc(story.id)}</span>
+        <span class="prio ${esc((story.priority || '').toLowerCase())}">${esc(story.priority)}</span>
+        <span class="story-title">${esc(story.title)}</span>
+      </div>
+      <p class="story-body">${esc(story.story)}</p>
+      <ul class="story-ac">${(story.criteria || []).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      <p class="story-evidence">Evidence: ${esc(story.evidence)}</p>
+    </article>`).join('');
+  return `
+    <section class="exploration">
+      <div class="stages-head">
+        <h3>Exploration</h3>
+        <span class="count">${pages.length} pages · ${stories.length} derived stories</span>
+      </div>
+      <p class="hint">A link was enough: the harness followed the site's own links, read the
+        forms, and wrote the stories and their criteria from what the pages actually show.</p>
+      <table class="pages">
+        <thead><tr><th>HTTP</th><th>Page</th><th>Title</th><th>Forms</th><th>Links</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <div class="stories">${cards}</div>
     </section>`;
 }
 

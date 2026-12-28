@@ -1,9 +1,9 @@
 {
   "storyId": "unknown",
-  "capturedAt": "2026-12-28T14:56:01.314Z",
+  "capturedAt": "2026-12-28T18:26:04.048Z",
   "requests": [
     {
-      "url": "https://example.com/",
+      "url": "http://127.0.0.1:8901//login.html",
       "method": "GET",
       "resourceType": "document",
       "headers": {
@@ -14,61 +14,22 @@
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": "\"Linux\""
       },
-      "timestamp": 1798469760924
-    },
-    {
-      "url": "https://example.com/s.js",
-      "method": "GET",
-      "resourceType": "script",
-      "headers": {
-        "sec-ch-ua-platform": "\"Linux\"",
-        "referer": "https://example.com/",
-        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
-        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
-        "accept-language": "en-US",
-        "sec-ch-ua-mobile": "?0"
-      },
-      "timestamp": 1798469760993
+      "timestamp": 1798482358600
     }
   ],
   "responses": [
     {
-      "url": "https://example.com/",
+      "url": "http://127.0.0.1:8901//login.html",
       "method": "GET",
       "status": 200,
-      "requestTimestamp": 1798469760924,
-      "responseTimestamp": 1798469760964,
+      "requestTimestamp": 1798482358600,
+      "responseTimestamp": 1798482358605,
       "headers": {
-        "age": "9471",
-        "allow": "GET, HEAD",
-        "alt-svc": "h3=\":443\"; ma=86400",
-        "cf-cache-status": "HIT",
-        "cf-ray": "a71168c62dc74e7c-PDX",
-        "content-encoding": "br",
-        "content-type": "text/html; charset=utf-8",
-        "date": "Mon, 28 Dec 2026 14:56:00 GMT",
-        "last-modified": "Wed, 23 Dec 2026 16:49:07 GMT",
-        "server": "cloudflare"
-      }
-    },
-    {
-      "url": "https://example.com/s.js",
-      "method": "GET",
-      "status": 200,
-      "requestTimestamp": 1798469760993,
-      "responseTimestamp": 1798469761019,
-      "headers": {
-        "content-encoding": "br",
-        "cf-cache-status": "HIT",
-        "etag": "W/\"6b2d6edc-7ab\"",
-        "age": "593",
-        "allow": "GET, HEAD",
-        "cf-ray": "a71168c66e374e7c-PDX",
-        "alt-svc": "h3=\":443\"; ma=86400",
-        "date": "Mon, 28 Dec 2026 14:56:01 GMT",
-        "content-type": "text/javascript; charset=utf-8",
-        "last-modified": "Thu, 24 Dec 2026 19:13:32 GMT",
-        "server": "cloudflare"
+        "content-length": "247",
+        "content-type": "text/html",
+        "date": "Mon, 28 Dec 2026 18:25:58 GMT",
+        "last-modified": "Mon, 28 Dec 2026 18:24:04 GMT",
+        "server": "SimpleHTTP/0.6 Python/3.10.12"
       }
     }
   ]

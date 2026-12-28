@@ -767,6 +767,128 @@ def fetch_ticket(provider: str, ticket_id: str) -> tuple[bool, dict]:
 
 
 
+# ── exploration: a link alone is enough ─────────────────────────────────────
+
+def same_site(a: str, b: str) -> bool:
+    try:
+        pa, pb = urllib.parse.urlparse(a), urllib.parse.urlparse(b)
+    except ValueError:
+        return False
+    return pa.netloc == pb.netloc
+
+
+def crawl_site(url: str, user_agent: str = "", max_pages: int = 6) -> dict:
+    """Follow the links a visitor could follow, and keep what each page shows."""
+    first = fetch_site(url, user_agent=user_agent)
+    pages = [first]
+    seen = {first.get("final_url") or url}
+    queue = [urllib.parse.urljoin(first.get("final_url") or url, link["href"])
+             for link in (first.get("links") or []) if link.get("href")]
+    while queue and len(pages) < max_pages:
+        candidate = queue.pop(0)
+        if candidate in seen or not same_site(url, candidate):
+            continue
+        if re.search(r"(log-?out|sign-?out|delete|unsubscribe|mailto:|tel:)", candidate, re.I):
+            continue
+        seen.add(candidate)
+        page = fetch_site(candidate, user_agent=user_agent)
+        page["url"] = page.get("final_url") or candidate
+        pages.append(page)
+    flows = []
+    for page in pages:
+        for form in page.get("forms") or []:
+            flows.append({"page": page.get("final_url") or page.get("url") or url,
+                          "kind": form.get("kind") or form.get("purpose") or "form",
+                          "fields": form.get("fields") or []})
+    return {
+        "start": url,
+        "fetched_at": now_iso(),
+        "pages": [{
+            "url": p.get("final_url") or p.get("url"),
+            "status": p.get("status_code"),
+            "ok": p.get("ok"),
+            "title": p.get("title"),
+            "headings": [h["text"] for h in (p.get("headings") or [])][:5],
+            "forms": len(p.get("forms") or []),
+            "links": len(p.get("links") or []),
+            "error": p.get("error") or "",
+        } for p in pages],
+        "flows": flows,
+    }
+
+
+def derive_stories(crawl: dict) -> list[dict]:
+    """Turn what the crawl saw into stories with criteria and a priority.
+
+    Rules, not guesses: every story names the page and the evidence it came from.
+    """
+    stories: list[dict] = []
+    home = (crawl.get("pages") or [{}])[0]
+    if home.get("ok"):
+        stories.append({
+            "id": "EX-1", "priority": "P0",
+            "title": "The home page loads and renders",
+            "evidence": f"HTTP {home.get('status')} from {home.get('url')}",
+            "story": (f"As a visitor I want to open {home.get('url')} and see the page, "
+                      "so that I can start using the site."),
+            "criteria": [
+                "The page answers with a success status",
+                "A title is present and the main heading is visible",
+                "The page has no console error that stops it rendering",
+            ],
+        })
+    index = len(stories)
+    for flow in crawl.get("flows") or []:
+        index += 1
+        fields = flow.get("fields") or []
+
+        def field_name(field):
+            if isinstance(field, dict):
+                return str(field.get("name") or field.get("type") or "field")
+            return str(field)
+
+        names = ", ".join(field_name(field) for field in fields[:6]) or "no named fields"
+        kind = str(flow.get("kind") or "form")
+        haystack = f"{kind} {names} {flow.get('page')}"
+        priority = "P1" if re.search(
+            r"(login|signin|sign-in|log-in|checkout|payment|search|signup|register|"
+            r"password|email|cart|order)", haystack, re.I) else "P2"
+        stories.append({
+            "id": f"EX-{index}", "priority": priority,
+            "title": (f"The form on {flow.get('page')} works" if kind == "form"
+                      else f"The {kind} form on {flow.get('page')} works"),
+            "evidence": f"form with fields: {names}",
+            "story": (f"As a visitor I want to submit the {kind} form at "
+                      f"{flow.get('page')} so that I can complete that step."),
+            "criteria": [
+                f"Every field is present and labelled: {names}",
+                "Submitting with the fields empty shows a validation message, not a crash",
+                "Submitting with valid input moves the visitor forward and shows a result",
+            ],
+        })
+        if len(stories) >= 6:
+            break
+    for page in (crawl.get("pages") or [])[1:]:
+        if len(stories) >= 6:
+            break
+        if not page.get("ok") or not page.get("headings"):
+            continue
+        index += 1
+        stories.append({
+            "id": f"EX-{index}", "priority": "P3",
+            "title": f"{page.get('title') or page.get('url')} is reachable and readable",
+            "evidence": f"linked from the start page, HTTP {page.get('status')}",
+            "story": (f"As a visitor I want to reach {page.get('url')} from the site's own "
+                      "links, so that I can use that part of the product."),
+            "criteria": [
+                "The page is reachable by following a link on the start page",
+                "It renders its heading and body content",
+                "It does not answer with an error status",
+            ],
+        })
+    return stories
+
+
 # ── story + project files ────────────────────────────────────────────────────
 
 def build_story(run: dict) -> str:
@@ -778,12 +900,30 @@ def build_story(run: dict) -> str:
     if run["kind"] == "url":
         url = data["url"]
         snap = run.get("intake") or {}
-        lines.append(
-            f"As a visitor, I want to open {url} and use what the site offers, "
-            "so that I can get what I came for."
-        )
-        lines += ["", "## Acceptance Criteria", ""]
-        lines += [
+        derived = run.get("stories") or []
+        if derived:
+            lines.append(
+                "The harness explored this site from the link alone and derived the "
+                "stories below from what the pages actually show.")
+            lines += ["", "## Acceptance Criteria", ""]
+            for story in derived:
+                lines += [
+                    f"### {story['id']} · {story['priority']} — {story['title']}",
+                    "",
+                    story["story"],
+                    "",
+                    f"Evidence: {story['evidence']}",
+                    "",
+                ]
+                lines += [f"- {item}" for item in story["criteria"]]
+                lines.append("")
+        else:
+            lines.append(
+                f"As a visitor, I want to open {url} and use what the site offers, "
+                "so that I can get what I came for."
+            )
+        lines += [] if derived else ["", "## Acceptance Criteria", ""]
+        lines += [] if derived else [
             "### AC1 — The page loads",
             "",
             "**Given** a visitor with a browser",
@@ -802,13 +942,20 @@ def build_story(run: dict) -> str:
             "**When** the visitor reads the page",
             "**Then** the links to the site's sections are present and reachable",
             "",
-            "## Notes",
+        ]
+        lines += ["## Notes",
             "",
             f"- Site intake by the harness UI at {snap.get('fetched_at', now_iso())}.",
             f"- HTTP {snap.get('status_code')} from {snap.get('final_url') or url} "
             f"in {snap.get('elapsed_ms', 0)} ms.",
             f"- Page title: {snap.get('title') or '(none)'}",
         ]
+        if run.get("crawl"):
+            explored = run["crawl"].get("pages") or []
+            lines.append(f"- Explored {len(explored)} pages from the link alone: "
+                         + ", ".join(page.get("url") or "" for page in explored[:6]))
+            lines.append(f"- Derived {len(run.get('stories') or [])} stories, "
+                         "each with a priority and the evidence it came from.")
         if snap.get("description"):
             lines.append(f"- Meta description: {snap['description']}")
         headings = snap.get("headings") or []
@@ -996,6 +1143,15 @@ class Run:
                                  f"title “{snapshot['title'] or '(none)'}” · "
                                  f"{len(snapshot['headings'])} headings · "
                                  f"{len(snapshot['links'])} links")
+                        self.set_status("exploring")
+                        self.log("Exploring: following the site's own links")
+                        crawl = crawl_site(self.state["input"]["url"],
+                                           preset["user_agent"])
+                        self.state["crawl"] = crawl
+                        self.state["stories"] = derive_stories(crawl)
+                        self.log(f"Explored {len(crawl['pages'])} pages · "
+                                 f"derived {len(self.state['stories'])} stories with priorities")
+                        self.save()
                     else:
                         self.log("Site intake failed: " + snapshot["error"])
                         self.set_status("awaiting_confirmation")
