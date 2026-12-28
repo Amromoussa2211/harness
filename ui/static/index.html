@@ -71,6 +71,16 @@
         </div>
 
         <div class="field">
+          <label for="deviceSelect">Target</label>
+          <select id="deviceSelect"></select>
+          <div class="segmented" id="platformSwitch" style="margin-top:8px">
+            <button type="button" class="seg active" data-platform="web">Web</button>
+            <button type="button" class="seg" data-platform="android" id="nativeBtn">Android (native)</button>
+          </div>
+          <p class="hint" id="deviceHint">The same engine with a phone viewport and a phone user agent.</p>
+        </div>
+
+        <div class="field">
           <label>How the stages run</label>
           <div class="segmented" id="modeSwitch">
             <button type="button" class="seg active" data-mode="ai">AI-assisted</button>

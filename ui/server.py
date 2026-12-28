@@ -66,6 +66,26 @@ DEFAULT_SETTINGS = {
     "local_model": "",
     "temperature": 0.3,
     "max_free_models": 12,
+    "device": "desktop",         # desktop | iphone-13 | pixel-5 | android-360
+}
+
+# Device presets: the same Playwright engine, a phone viewport and a phone UA.
+DEVICES = {
+    "desktop": {"label": "Desktop (1280x720)", "playwright": "", "viewport": "1280x720",
+                "user_agent": ""},
+    "iphone-13": {"label": "iPhone 13 (390x844)", "playwright": "iPhone 13",
+                  "viewport": "390x844",
+                  "user_agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+                                 "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
+                                 "Mobile/15E148 Safari/604.1")},
+    "pixel-5": {"label": "Pixel 5 (393x851)", "playwright": "Pixel 5",
+                "viewport": "393x851",
+                "user_agent": ("Mozilla/5.0 (Linux; Android 13; Pixel 5) AppleWebKit/537.36 "
+                               "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")},
+    "android-360": {"label": "Android phone (360x800)", "playwright": "Pixel 5",
+                    "viewport": "360x800",
+                    "user_agent": ("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 "
+                                   "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")},
 }
 
 OPENROUTER_KEY_FILE = UI_DIR / "openrouter.key"
@@ -144,6 +164,13 @@ def harness_env(settings: dict) -> dict:
     env["AI_TIMEOUT_S"] = "180"
     if chrome_path():
         env["PW_CHANNEL"] = "chrome"
+    device = settings.get("device") or "desktop"
+    if device != "desktop":
+        env["QA_DEVICE"] = device
+        env["QA_VIEWPORT"] = DEVICES.get(device, DEVICES["desktop"])["viewport"]
+    else:
+        env.pop("QA_DEVICE", None)
+        env.pop("QA_VIEWPORT", None)
 
     # A local model is always the last link in the chain, whatever the provider.
     local_base = (settings.get("local_base_url") or "").strip()
@@ -317,7 +344,53 @@ class SiteParser(HTMLParser):
             self._anchor_text.append(data)
 
 
-def fetch_site(url: str, timeout: int = 20) -> dict:
+def adb_status() -> dict:
+    """Is there an Android device on this machine that Appium could drive?"""
+    adb = shutil.which("adb")
+    status = {"adb": adb or "", "devices": [], "appium": shutil.which("appium") or "",
+              "driver": False, "ready": False, "reason": "", "check": "adb devices"}
+    if not adb:
+        status["reason"] = ("adb is not installed here, so a native Android run is not "
+                            "possible on this machine.")
+        return status
+    try:
+        out = subprocess.run([adb, "devices"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        status["reason"] = f"adb could not be run: {exc}"
+        return status
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            status["devices"].append(parts[0])
+    if not status["devices"]:
+        status["reason"] = ("No Android device connected. Plug the phone in, enable USB "
+                            "debugging, then run `adb devices` and accept the prompt on "
+                            "the phone.")
+        return status
+    if not status["appium"]:
+        status["reason"] = ("A device is connected, but Appium is not installed "
+                            "(`npm install -g appium && appium driver install uiautomator2`).")
+        return status
+    try:
+        listed = subprocess.run([status["appium"], "driver", "list"], capture_output=True,
+                                text=True, timeout=20).stdout.lower()
+        status["driver"] = "uiautomator2" in listed
+    except (OSError, subprocess.SubprocessError):
+        status["driver"] = False
+    if not status["driver"]:
+        status["reason"] = ("Appium is installed but the uiautomator2 driver is not "
+                            "(`appium driver install uiautomator2`).")
+        return status
+    status["ready"] = True
+    return status
+
+
+def device_preset(settings: dict) -> dict:
+    return DEVICES.get(settings.get("device") or "desktop", DEVICES["desktop"])
+
+
+def fetch_site(url: str, timeout: int = 20, user_agent: str = "") -> dict:
     """Fetch a site the way a visitor would and report what is actually there."""
     result = {
         "ok": False,
@@ -342,7 +415,7 @@ def fetch_site(url: str, timeout: int = 20) -> dict:
         return result
 
     request = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; QA-Harness-UI/1.0)",
+        "User-Agent": user_agent or "Mozilla/5.0 (compatible; QA-Harness-UI/1.0)",
         "Accept": "text/html,application/xhtml+xml",
     })
     started = time.time()
@@ -374,6 +447,18 @@ def fetch_site(url: str, timeout: int = 20) -> dict:
         parser.feed(html)
     except Exception as exc:  # a malformed page should not fail the run
         result["error"] = f"Page fetched but could not be parsed: {exc}"
+    viewport = re.search(
+        r'<meta[^>]+name=["\']viewport["\'][^>]*>', html, re.IGNORECASE)
+    mobile_hints = []
+    if viewport:
+        mobile_hints.append("declares a viewport meta tag")
+    if re.search(r'@media[^{]*(max-width|min-width)', html, re.IGNORECASE):
+        mobile_hints.append("uses responsive media queries")
+    if re.search(r'(is-mobile|mobile-nav|hamburger|menu-toggle)', html, re.IGNORECASE):
+        mobile_hints.append("has a mobile nav pattern")
+    result["device_user_agent"] = bool(user_agent)
+    result["mobile_viewport"] = bool(viewport)
+    result["mobile_hints"] = mobile_hints
     result.update({
         "ok": True,
         "title": " ".join(parser.title.split())[:200],
@@ -737,6 +822,12 @@ def build_story(run: dict) -> str:
                 l["text"] for l in snap["links"][:10]))
         if snap.get("error"):
             lines.append(f"- Site intake warning: {snap['error']}")
+        if data.get("device") and data["device"] != "desktop":
+            label = DEVICES.get(data["device"], {}).get("label", data["device"])
+            lines.append(f"- Target device: {label} (mobile web).")
+            hints = snap.get("mobile_hints") or []
+            lines.append("- Mobile layout: " + (", ".join(hints) if hints else
+                         "no responsive or mobile signals found in the served HTML"))
     else:
         lines.append(data.get("story", "").strip() or "(no user story given)")
         acceptance = (data.get("acceptance") or "").strip()
@@ -805,6 +896,15 @@ def build_project_yaml(run: dict) -> str:
     ]
     if app_url:
         lines += [f"app_url: {json.dumps(app_url)}", ""]
+    device = data.get("device") or "desktop"
+    if device != "desktop":
+        lines += [
+            "device:",
+            f"  name: {json.dumps(device)}",
+            f"  viewport: {json.dumps(DEVICES.get(device, {}).get('viewport', ''))}",
+            "  mobile_web: true",
+            "",
+        ]
     return "\n".join(lines)
 
 
@@ -886,7 +986,10 @@ class Run:
                 if self.state["kind"] == "url":
                     self.set_status("intake")
                     self.log("Site intake: fetching " + self.state["input"]["url"])
-                    snapshot = fetch_site(self.state["input"]["url"])
+                    preset = DEVICES.get(self.state["input"].get("device") or "desktop",
+                                         DEVICES["desktop"])
+                    snapshot = fetch_site(self.state["input"]["url"],
+                                          user_agent=preset["user_agent"])
                     self.state["intake"] = snapshot
                     if snapshot["ok"]:
                         self.log(f"Site intake: HTTP {snapshot['status_code']} · "
@@ -1171,6 +1274,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             elif path == "/api/settings":
                 self.send_json(settings_view())
+            elif path == "/api/devices":
+                self.send_json({"devices": [{"id": k, "label": v["label"]}
+                                            for k, v in DEVICES.items()],
+                                "native": adb_status()})
             elif path == "/api/integrations":
                 self.send_json(integrations_view())
             elif path == "/api/ticket":
@@ -1352,6 +1459,13 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body_json()
         kind = data.get("kind") if data.get("kind") in ("url", "story", "ticket") else "url"
         mode = "ai" if data.get("mode") == "ai" else "deterministic"
+        device = data.get("device") if data.get("device") in DEVICES else "desktop"
+        platform = "android" if data.get("platform") == "android" else "web"
+        if platform == "android":
+            native = adb_status()
+            if not native["ready"]:
+                self.send_json({"error": native["reason"]}, 400)
+                return
         url = (data.get("url") or "").strip()
         story = (data.get("story") or "").strip()
         title = (data.get("title") or "").strip()
@@ -1397,6 +1511,8 @@ class Handler(BaseHTTPRequestHandler):
             "title": title,
             "acceptance": acceptance,
             "ticket": ticket,
+            "device": device,
+            "platform": platform,
         }, mode, settings)
         with RUNS_LOCK:
             RUNS[run_id] = run
@@ -1444,6 +1560,8 @@ def settings_view() -> dict:
         "local_model": settings.get("local_model", ""),
         "temperature": settings.get("temperature", 0.3),
         "max_free_models": settings.get("max_free_models", 12),
+        "device": settings.get("device", "desktop"),
+        "devices": [{"id": key, "label": value["label"]} for key, value in DEVICES.items()],
         "api_key_set": bool(key),
         "api_key_source": ("env" if os.environ.get("OPENROUTER_API_KEY")
                            else "file" if OPENROUTER_KEY_FILE.exists() and key else
@@ -1475,6 +1593,8 @@ def health() -> dict:
         "provider_reason": snapshot.get("reason", ""),
         "ai_ready": snapshot["provider"] != "noop",
         "integrations": integrations_view(),
+        "device": settings.get("device", "desktop"),
+        "native": adb_status(),
         "execution_ready": bool(npx and playwright_pkg),
     }
 

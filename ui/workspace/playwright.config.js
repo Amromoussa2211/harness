@@ -7,7 +7,15 @@
 // PW_CHANNEL=chrome uses an installed Google Chrome instead of the bundled
 // Playwright browsers; the UI sets it when it finds one on the machine.
 
-const { defineConfig } = require('@playwright/test');
+const { defineConfig, devices } = require('@playwright/test');
+
+// QA_DEVICE comes from the UI: the same engine, a phone viewport and UA.
+const PRESETS = {
+  'iphone-13': devices['iPhone 13'],
+  'pixel-5': devices['Pixel 5'],
+  'android-360': { ...devices['Pixel 5'], viewport: { width: 360, height: 800 } },
+};
+const preset = PRESETS[process.env.QA_DEVICE] || {};
 
 module.exports = defineConfig({
   testDir: '.',
@@ -18,6 +26,7 @@ module.exports = defineConfig({
   workers: 1,
   reporter: [['line']],
   use: {
+    ...preset,
     baseURL: process.env.BASE_URL || 'http://localhost:8080',
     headless: true,
     channel: process.env.PW_CHANNEL || undefined,

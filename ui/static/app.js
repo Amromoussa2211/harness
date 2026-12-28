@@ -10,6 +10,9 @@ const state = {
   currentRun: null,
   kind: 'url',
   mode: 'ai',
+  device: 'desktop',
+  platform: 'web',
+  native: null,
   openStage: null,
   openArtifact: null,
   pollTimer: null,
@@ -50,6 +53,7 @@ async function boot() {
   renderSettings();
   renderIntegrations();
   renderTicketTab();
+  renderDevices();
   await loadRuns();
   const deep = location.hash.match(/^#\/run\/([\w.-]+)(?:\/([\w-]+))?/);
   if (deep) {
@@ -92,6 +96,15 @@ function wire() {
   $('#clickupRevoke').addEventListener('click', () => revokeIntegration('clickup'));
   $('#jiraRevoke').addEventListener('click', () => revokeIntegration('jira'));
   $('#fetchTicketBtn').addEventListener('click', fetchTicket);
+  $('#deviceSelect').addEventListener('change', () => {
+    state.device = $('#deviceSelect').value;
+    renderDevices();
+  });
+  $$('#platformSwitch .seg').forEach((seg) => seg.addEventListener('click', () => {
+    if (seg.dataset.platform === 'android' && !(state.native && state.native.ready)) return;
+    state.platform = seg.dataset.platform;
+    renderDevices();
+  }));
   $('#ticketProvider').addEventListener('change', () => {
     state.ticket = null;
     renderTicketPreview();
@@ -139,6 +152,9 @@ function renderHealth() {
     h.execution_ready ? 'playwright ready' : 'playwright not installed'}</span>`);
   if (h.browser) chips.push(`<span class="chip ok"><span class="dot"></span>${esc(h.browser)}</span>`);
   chips.push(`<span class="chip ${h.k6 ? 'ok' : ''}"><span class="dot"></span>${h.k6 ? 'k6' : 'no k6'}</span>`);
+  const native = h.native || { ready: false, reason: '' };
+  chips.push(`<span class="chip ${native.ready ? 'ok' : 'muted'}" title="${esc(native.reason || '')}">${
+    native.ready ? '<span class="dot"></span>android device ready' : '<span class="dot"></span>no android device'}</span>`);
   const providers = (state.integrations && state.integrations.providers)
     || (h.integrations && h.integrations.providers) || {};
   Object.keys(providers).forEach((name) => {
@@ -286,6 +302,45 @@ async function setActiveProvider(provider) {
   }
 }
 
+function renderDevices() {
+  const settings = state.settings || {};
+  const devices = settings.devices || [{ id: 'desktop', label: 'Desktop (1280x720)' }];
+  const native = (state.health && state.health.native) || state.native || { ready: false, reason: '' };
+  state.native = native;
+
+  const select = $('#deviceSelect');
+  if (select && !select.options.length) {
+    select.innerHTML = devices.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}</option>`).join('');
+    select.value = state.device;
+  }
+  if (select) {
+    select.disabled = state.platform === 'android';
+    select.value = state.device;
+  }
+
+  const nativeBtn = $('#nativeBtn');
+  if (nativeBtn) {
+    nativeBtn.disabled = !native.ready;
+    nativeBtn.title = native.ready ? 'Run on the Android device adb can see' : (native.reason || '');
+  }
+  $$('#platformSwitch .seg').forEach((seg) => {
+    seg.classList.toggle('active', seg.dataset.platform === state.platform);
+  });
+  const hint = $('#deviceHint');
+  if (hint) {
+    if (state.platform === 'android') {
+      hint.textContent = native.ready
+        ? `Native run on the Android device adb can see (${(native.devices || []).join(', ')}).`
+        : `Android native is not available here: ${native.reason}`;
+    } else if (state.device !== 'desktop') {
+      hint.textContent = 'Mobile web: same Playwright engine, a phone viewport and user agent. '
+        + 'The intake reads the page the way the phone would.';
+    } else {
+      hint.textContent = 'The same engine with a phone viewport and a phone user agent.';
+    }
+  }
+}
+
 function renderTicketTab() {
   const ints = state.integrations || {};
   const providers = ints.providers || {};
@@ -417,7 +472,8 @@ async function startRun(event) {
   event.preventDefault();
   const error = $('#formError');
   error.hidden = true;
-  const payload = { kind: state.kind, mode: state.mode };
+  const payload = { kind: state.kind, mode: state.mode,
+    device: state.device, platform: state.platform };
 
   if (state.kind === 'ticket') {
     payload.provider = $('#ticketProvider').value;
@@ -554,6 +610,10 @@ function renderRun() {
         ${run.input && run.input.ticket ? `<span class="pill ticket" title="${esc(run.input.ticket.title || '')}">${
           esc((run.input.ticket.provider === 'jira' ? 'Jira' : 'ClickUp') + ' ' + run.input.ticket.id)}</span>` : ''}
         ${integrationPills(run)}
+        ${run.input && run.input.device && run.input.device !== 'desktop'
+          ? `<span class="pill">${esc(((state.settings && state.settings.devices) || [])
+              .find((d) => d.id === run.input.device)?.label || run.input.device)}</span>` : ''}
+        ${run.input && run.input.platform === 'android' ? '<span class="pill">android native</span>' : ''}
         <span class="pill">${esc(run.stages.filter((s) => s.status === 'completed').length)}/${esc(run.stages.length || 14)} stages</span>
       </div>
       ${notice}

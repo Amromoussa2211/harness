@@ -9,6 +9,86 @@ python3 ui/server.py            # http://127.0.0.1:8765
 python3 ui/server.py --port 9000
 ```
 
+## Run it locally
+
+Written for a clean clone on macOS. You need Python 3.11 or newer, Node 18 or newer
+with npm, and Google Chrome installed. Playwright drives your installed Chrome, so it
+downloads no browsers.
+
+```bash
+# 1. get the code
+git clone https://github.com/Amromoussa2211/harness.git
+cd harness
+git checkout feat/qa-harness-ui
+
+# 2. Python: the harness needs PyYAML, the UI needs nothing else
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --upgrade pip pyyaml
+
+# 3. the Playwright target project the harness runs specs in
+cd ui/workspace && npm install && cd ../..
+
+# 4. the model key — any one of these
+export OPENROUTER_API_KEY=sk-or-v1-...      # this shell only
+# or:  printf '%s' 'sk-or-v1-...' > ui/openrouter.key     (git-ignored, mode 600)
+# or:  paste it in Settings → API key                      (kept in ui/settings.json)
+
+# 5. start it
+python3 ui/server.py
+```
+
+Open <http://127.0.0.1:8765>, put a site in **Site to test** and press **Run the
+harness**. A run takes a few minutes with a free model, because eight of the fourteen
+stages ask a model for something.
+
+Without a key the UI still works: every AI stage says it used the noop model and the
+report says so. Add the key when you want real output.
+
+Everything the app writes is created on first use and git-ignored:
+`ui/settings.json` (provider settings, optional key), `ui/integrations.json` (tracker
+tokens), `runs/<run-id>/run.json` (run state and log), `projects/ui-<run>/` (the
+project.yaml and story a run is driven from) and `shared-state/<story>/` (the
+harness's own artifacts). Delete any of them and the app recreates it.
+
+If something is missing the UI says so in the top bar: `playwright not installed`
+means step 3 was skipped, `no OpenRouter key yet` means step 4 was skipped, and
+`chrome` means the browser was not found on `PATH`.
+
+### Mobile web
+
+**Target** in the new-run form switches the same Playwright engine to a phone: iPhone
+13 (390×844), Pixel 5 (393×851) or a plain Android phone (360×800). The run gets the
+device viewport and user agent, the intake fetches the page with the phone user agent,
+and the story records whether the page declares a viewport meta tag, uses responsive
+media queries or has a mobile nav pattern. The choice is stored with the run, so a
+report always says which device it was for. `QA_DEVICE` is the environment variable
+behind it if you drive the harness without the UI.
+
+### Native Android (adb + Appium)
+
+Native is a local-device path, not a hosted one: it drives a phone that `adb` can see
+on the machine running the harness. On a hosted URL it will always show as
+unavailable, which is expected; mobile web still works there.
+
+```bash
+brew install --cask android-platform-tools   # gives you adb
+npm install -g appium
+appium driver install uiautomator2
+adb devices                                  # unlock the phone, enable USB debugging,
+                                             # then accept the prompt on the phone
+```
+
+`adb devices` must list your phone with the word `device` next to it. Then pick
+**Android (native)** under **Target**. The button stays disabled, with the reason on
+it, until adb sees a device *and* Appium with the uiautomator2 driver is installed —
+the UI never falls back to web silently.
+
+What is wired in this build: the adb/Appium detection, the per-run platform setting,
+the device recorded in the project file, and the refusal path with its reason. The
+Appium execution itself is **not** implemented yet, so a native run is refused with
+that message rather than quietly executed as a web run. Mobile web is complete.
+
 Standard library only. PyYAML is the one dependency and `qa-run` already needs it.
 
 ## What a run does
