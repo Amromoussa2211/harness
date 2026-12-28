@@ -726,17 +726,38 @@ class FallbackProvider(LLMProvider):
 
     name = "fallback"
 
+    # Which models answered recently, shared across stages and runs in this
+    # process: the ones that worked a minute ago are the ones to ask first.
+    _LAST_SUCCESS: dict[str, float] = {}
+
     def __init__(self, endpoints: list[dict], temperature: float = 0.3,
                  timeout_s: float = 120.0, backoff_s: float = 1.5,
-                 chain_backoff_s: float = 8.0, **kwargs: Any) -> None:
+                 chain_backoff_s: float = 8.0, model_timeout_s: float = 35.0,
+                 second_pass_models: int = 4, **kwargs: Any) -> None:
         self.endpoints = [e for e in endpoints if e.get("base_url") and e.get("model")]
         self.model = self.endpoints[0]["model"] if self.endpoints else "none"
         self.temperature = temperature
-        self.timeout_s = timeout_s
+        # A dead model must not hold a stage: cap the per-call timeout, whatever
+        # the run-level AI_TIMEOUT_S says.
+        self.timeout_s = min(float(timeout_s or model_timeout_s), model_timeout_s)
         self.backoff_s = backoff_s
         self.chain_backoff_s = chain_backoff_s
+        self.second_pass_models = second_pass_models
         self.last_model = ""
         self.attempts: list[dict] = []
+
+    def _ordered(self, endpoints: list[dict]) -> list[dict]:
+        """Recently successful models first, the rest in their original order."""
+        now = time.time()
+
+        def rank(item):
+            index, endpoint = item
+            seen = self._LAST_SUCCESS.get(endpoint["model"], 0.0)
+            # success within the last 10 minutes outranks everything else
+            fresh = 0 if seen and now - seen < 600 else 1
+            return (fresh, -seen, index)
+
+        return [endpoint for _, endpoint in sorted(enumerate(endpoints), key=rank)]
 
     def _attempt(self, endpoint: dict, messages: list[dict], **kwargs: Any) -> dict:
         """One call to one model, with a single short backoff retry."""
@@ -782,10 +803,17 @@ class FallbackProvider(LLMProvider):
             if sweep:
                 print("WARNING: every model was busy; waiting and walking the chain again.", file=sys.stderr)
                 time.sleep(self.chain_backoff_s)
-            for endpoint in self.endpoints:
+            # First pass: the whole chain, best-known models first. Second pass:
+            # only the handful that answered most recently, so a jammed pool
+            # cannot stretch one stage into minutes.
+            candidates = self._ordered(self.endpoints)
+            if sweep == 1 and self.second_pass_models > 0:
+                candidates = candidates[:self.second_pass_models]
+            for endpoint in candidates:
                 label = endpoint.get("label") or endpoint["base_url"]
                 result = self._attempt(endpoint, messages, **kwargs)
                 if not result.get("error"):
+                    self._LAST_SUCCESS[endpoint["model"]] = time.time()
                     self.last_model = result.get("raw_model") or endpoint["model"]
                     result["raw_model"] = self.last_model
                     result["raw_provider"] = label
