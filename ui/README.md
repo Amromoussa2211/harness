@@ -64,6 +64,35 @@ The OpenRouter key is read server-side from `OPENROUTER_API_KEY`, then
 `ui/settings.json` is git-ignored. With no key the run says so and uses noop instead
 of failing at the last stage.
 
+## Integrations (ClickUp, Jira)
+
+A run can start from a ticket instead of a pasted story. Connect the tracker in
+**Settings → Integrations**, and the new-run form grows a **Ticket** tab.
+
+- **ClickUp** needs only an API token (Settings → Apps → API token in ClickUp). It is
+  sent as a plain `Authorization` header to `api.clickup.com/api/v2`.
+- **Jira** needs the site URL, the account email and an API token, sent as HTTP Basic
+  auth to `<site>/rest/api/3`, falling back to `/rest/api/2` for older servers.
+- Both are checked against the vendor's own `/myself` endpoint before anything is
+  stored, so a wrong token fails on the Connect button instead of mid-run.
+- With both connected, the panel has a switch for which one runs use; the ticket form
+  also lets you pick per run.
+- **Revoke** deletes the stored token from disk. It is not just hidden.
+
+The ticket's title, description and acceptance criteria become the story. Acceptance
+criteria come from the ticket body (an "Acceptance Criteria" block) and from a custom
+field named like it when the ticket has one. Jira Cloud descriptions arrive in
+Atlassian Document Format and are flattened to plain text.
+
+**Where tokens live.** `ui/integrations.json`, which is git-ignored, written mode 600
+where the filesystem allows it, and never returned to the page: the page only learns
+"connected", the account name and the last four characters. There is no route from the
+API back to the token, because the server makes the vendor call itself. Deleting the
+file disconnects both trackers.
+
+Two environment variables exist only as test seams, so the flow can be walked against a
+local stub: `CLICKUP_API_BASE` and `JIRA_API_BASE`.
+
 ## Files
 
 ```
@@ -74,6 +103,7 @@ ui/
   static/styles.css         two themes
   workspace/                Playwright target project (npm install once)
   settings.json             written by the app, git-ignored
+  integrations.json         tracker tokens, git-ignored, never sent to the page
 runs/<run-id>/run.json      run state and log, git-ignored
 projects/ui-<run>/          project.yaml + story for the run, git-ignored
 shared-state/<story>/       the harness's own artifacts
@@ -88,12 +118,18 @@ shared-state/<story>/       the harness's own artifacts
 | POST | `/api/settings` | save provider settings |
 | GET | `/api/models` | refresh the free-model chain from OpenRouter |
 | GET | `/api/runs` | recent runs |
-| POST | `/api/runs` | `{kind:"url"\|"story", url, title, story, acceptance, mode}` |
+| POST | `/api/runs` | `{kind:"url"\|"story"\|"ticket", url, title, story, acceptance, provider, ticket_id, mode}` |
 | GET | `/api/runs/<id>` | run state: intake, stages, artifacts, report |
 | GET | `/api/runs/<id>/artifact?path=` | one artifact's text |
 | GET | `/api/runs/<id>/download` | zip of every artifact |
 | POST | `/api/runs/<id>/continue` | continue past a failed site intake |
 | POST | `/api/runs/<id>/stop` | stop a run |
+| GET | `/api/integrations` | which trackers are connected, which one runs use |
+| POST | `/api/integrations/clickup` | `{token}` — check it, then store it |
+| POST | `/api/integrations/jira` | `{site, email, token}` — check, then store |
+| POST | `/api/integrations/revoke` | `{provider}` — delete the stored token |
+| POST | `/api/integrations/active` | `{provider}` — which tracker a run uses |
+| GET | `/api/ticket?provider=&id=` | fetch one ticket as story input |
 
 ## Deep links
 

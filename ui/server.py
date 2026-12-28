@@ -28,6 +28,7 @@ Standard library only, plus PyYAML (already required by qa-run).
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -389,6 +390,298 @@ def fetch_site(url: str, timeout: int = 20) -> dict:
     return result
 
 
+# ── integrations (ClickUp, Jira) ─────────────────────────────────────────────
+#
+# Tokens live in ui/integrations.json (git-ignored, mode 600) and never leave
+# this process: the page only ever learns "connected" plus a four-character
+# hint. Revoke deletes the stored token from the file.
+
+INTEGRATIONS_PATH = UI_DIR / "integrations.json"
+# Test seams: point the API clients at a local stub during a UI walkthrough.
+CLICKUP_API = os.environ.get("CLICKUP_API_BASE", "https://api.clickup.com/api/v2").rstrip("/")
+JIRA_API_BASE = os.environ.get("JIRA_API_BASE", "").rstrip("/")
+PROVIDER_LABELS = {"clickup": "ClickUp", "jira": "Jira"}
+JIRA_FIELD_CACHE: dict[str, dict] = {}
+
+
+def load_integrations() -> dict:
+    data = read_json(INTEGRATIONS_PATH, {}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("active", "")
+    return data
+
+
+def save_integrations(data: dict) -> None:
+    write_json(INTEGRATIONS_PATH, data)
+    try:
+        os.chmod(INTEGRATIONS_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _tail(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        return ""
+    return "…" + value[-4:] if len(value) > 8 else "set"
+
+
+def integrations_view() -> dict:
+    data = load_integrations()
+    clickup = data.get("clickup") or {}
+    jira = data.get("jira") or {}
+    providers = {
+        "clickup": {
+            "connected": bool(clickup.get("token")),
+            "label": "ClickUp",
+            "hint": _tail(clickup.get("token", "")),
+            "account": clickup.get("account", ""),
+            "since": clickup.get("since", ""),
+        },
+        "jira": {
+            "connected": bool(jira.get("token")),
+            "label": "Jira",
+            "hint": _tail(jira.get("token", "")),
+            "site": jira.get("site", ""),
+            "email": jira.get("email", ""),
+            "account": jira.get("account", ""),
+            "since": jira.get("since", ""),
+        },
+    }
+    connected = [name for name, info in providers.items() if info["connected"]]
+    active = data.get("active") or ""
+    if active not in connected:
+        active = connected[0] if connected else ""
+    return {"providers": providers, "active": active,
+            "any_connected": bool(connected), "connected": connected}
+
+
+def http_json(url: str, headers: dict, timeout: int = 20) -> tuple[int, object]:
+    """A GET that always returns (status, parsed body or an error string)."""
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+            try:
+                return response.status, json.loads(body) if body.strip() else {}
+            except json.JSONDecodeError:
+                return response.status, body[:400]
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        try:
+            parsed: object = json.loads(body)
+        except json.JSONDecodeError:
+            parsed = body[:300]
+        return exc.code, parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, f"could not reach the API: {exc}"
+
+
+def api_message(body: object) -> str:
+    if isinstance(body, dict):
+        for key in ("message", "errorMessages", "error", "err"):
+            value = body.get(key)
+            if isinstance(value, list) and value:
+                return str(value[0])
+            if isinstance(value, str) and value:
+                return value
+    if isinstance(body, str) and body:
+        return body[:200]
+    return "the API refused the request"
+
+
+def adf_text(node: object) -> str:
+    """Flatten Atlassian Document Format (Jira Cloud descriptions) to plain text."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(adf_text(item) for item in node)
+    if not isinstance(node, dict):
+        return ""
+    kind = node.get("type")
+    if kind == "text":
+        return str(node.get("text") or "")
+    if kind == "hardBreak":
+        return "\n"
+    if kind == "mention":
+        return "@" + str((node.get("attrs") or {}).get("text") or "someone")
+    inner = "".join(adf_text(child) for child in (node.get("content") or []))
+    if kind in ("paragraph", "heading"):
+        return inner + "\n"
+    if kind == "listItem":
+        return "- " + inner.strip() + "\n"
+    if kind in ("bulletList", "orderedList", "codeBlock", "blockquote", "panel"):
+        return inner + "\n"
+    return inner
+
+
+def split_acceptance(text: str) -> tuple[str, str]:
+    """Pull an acceptance-criteria block out of a plain-text description."""
+    text = (text or "").replace("\r\n", "\n").strip()
+    match = re.search(r"^[#*\s]*acceptance criteria[^\n]*\n", text, re.IGNORECASE | re.MULTILINE)
+    if not match:
+        return text, ""
+    head = text[:match.start()].strip()
+    tail = text[match.end():]
+    stop = re.search(r"^[#*\s]*(notes|definition of done|dod|references?|links?)\b",
+                     tail, re.IGNORECASE | re.MULTILINE)
+    criteria = (tail[:stop.start()] if stop else tail).strip()
+    return head, criteria
+
+
+def clickup_headers(token: str) -> dict:
+    return {"Authorization": token.strip(), "Accept": "application/json"}
+
+
+def validate_clickup(token: str) -> tuple[bool, str]:
+    status, body = http_json(CLICKUP_API + "/user", clickup_headers(token))
+    if status == 200 and isinstance(body, dict):
+        user = body.get("user") or {}
+        return True, str(user.get("username") or user.get("email") or "ClickUp account")
+    if status in (401, 403):
+        return False, "ClickUp rejected that token (HTTP %s)." % status
+    return False, f"ClickUp check failed: HTTP {status} · {api_message(body)}"
+
+
+def fetch_clickup_ticket(token: str, task_id: str) -> tuple[bool, dict]:
+    url = CLICKUP_API + "/task/" + urllib.parse.quote(task_id, safe="")
+    status, body = http_json(url, clickup_headers(token))
+    if status != 200 or not isinstance(body, dict):
+        if status == 404:
+            return False, {"error": f"ClickUp has no task {task_id} in reach."}
+        return False, {"error": f"ClickUp answered HTTP {status} · {api_message(body)}"}
+    description = str(body.get("text_content") or body.get("description") or "")
+    description, acceptance = split_acceptance(description)
+    for field in body.get("custom_fields") or []:
+        name = str(field.get("name") or "")
+        if "acceptance" in name.lower():
+            value = field.get("value")
+            if isinstance(value, str) and value.strip():
+                acceptance = (acceptance + "\n\n" + value.strip()).strip()
+    title = str(body.get("name") or task_id)
+    return True, {
+        "provider": "clickup",
+        "id": str(body.get("id") or task_id),
+        "custom_id": body.get("custom_id") or "",
+        "title": title,
+        "description": description.strip(),
+        "acceptance": acceptance.strip(),
+        "url": str(body.get("url") or ""),
+        "status": str((body.get("status") or {}).get("status") or ""),
+        "list": str((body.get("list") or {}).get("name") or ""),
+    }
+
+
+def jira_site(site: str) -> str:
+    site = (site or "").strip().rstrip("/")
+    if not site:
+        return ""
+    if not re.match(r"^https?://", site, re.IGNORECASE):
+        site = "https://" + site
+    return site
+
+
+def jira_headers(email: str, token: str) -> dict:
+    raw = f"{email.strip()}:{token.strip()}".encode("utf-8")
+    return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii"),
+            "Accept": "application/json"}
+
+
+def jira_get(site: str, email: str, token: str, path: str) -> tuple[int, object]:
+    """Jira Cloud answers on /rest/api/3, older servers on /rest/api/2."""
+    status, body = 0, {}
+    for version in ("3", "2"):
+        base = JIRA_API_BASE or site
+        status, body = http_json(f"{base}/rest/api/{version}{path}", jira_headers(email, token))
+        if status != 404:
+            return status, body
+    return status, body
+
+
+def validate_jira(site: str, email: str, token: str) -> tuple[bool, str]:
+    site = jira_site(site)
+    if not site:
+        return False, "Jira needs the site URL, for example https://your-team.atlassian.net."
+    status, body = jira_get(site, email, token, "/myself")
+    if status == 200 and isinstance(body, dict):
+        return True, str(body.get("displayName") or body.get("emailAddress") or "Jira account")
+    if status in (401, 403):
+        return False, f"Jira rejected those credentials (HTTP {status}). Check the email and token."
+    return False, f"Jira check failed: HTTP {status} · {api_message(body)}"
+
+
+def jira_field_names(site: str, email: str, token: str) -> dict:
+    cached = JIRA_FIELD_CACHE.get(site)
+    if cached is not None:
+        return cached
+    names: dict = {}
+    status, body = jira_get(site, email, token, "/field")
+    if status == 200 and isinstance(body, list):
+        for field in body:
+            if isinstance(field, dict) and field.get("id"):
+                names[str(field["id"])] = str(field.get("name") or "")
+    JIRA_FIELD_CACHE[site] = names
+    return names
+
+
+def fetch_jira_ticket(site: str, email: str, token: str, key: str) -> tuple[bool, dict]:
+    site = jira_site(site)
+    status, body = jira_get(site, email, token,
+                           "/issue/" + urllib.parse.quote(key, safe="") + "?fields=*all")
+    if status == 404:
+        return False, {"error": f"Jira has no issue {key} on {site}."}
+    if status != 200 or not isinstance(body, dict):
+        return False, {"error": f"Jira answered HTTP {status} · {api_message(body)}"}
+    fields = body.get("fields") or {}
+    description = fields.get("description")
+    if isinstance(description, dict):
+        description = adf_text(description)
+    description, acceptance = split_acceptance(str(description or ""))
+    names = jira_field_names(site, email, token)
+    for field_id, field_name in names.items():
+        if "acceptance" not in field_name.lower():
+            continue
+        value = fields.get(field_id)
+        if isinstance(value, dict):
+            value = adf_text(value)
+        if isinstance(value, str) and value.strip():
+            acceptance = (acceptance + "\n\n" + value.strip()).strip()
+    return True, {
+        "provider": "jira",
+        "id": str(body.get("key") or key),
+        "title": str(fields.get("summary") or key),
+        "description": description.strip(),
+        "acceptance": acceptance.strip(),
+        "url": f"{site}/browse/{urllib.parse.quote(str(body.get('key') or key), safe='')}",
+        "status": str((fields.get("status") or {}).get("name") or ""),
+        "list": str((fields.get("project") or {}).get("name") or ""),
+    }
+
+
+TICKET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def fetch_ticket(provider: str, ticket_id: str) -> tuple[bool, dict]:
+    data = load_integrations()
+    provider = (provider or "").strip().lower()
+    ticket_id = (ticket_id or "").strip()
+    if provider not in PROVIDER_LABELS:
+        return False, {"error": "Pick ClickUp or Jira."}
+    if not TICKET_ID_RE.match(ticket_id):
+        return False, {"error": "That does not look like a ticket id (letters, digits, dash)."}
+    stored = data.get(provider) or {}
+    if not stored.get("token"):
+        return False, {"error": f"{PROVIDER_LABELS[provider]} is not connected."}
+    if provider == "clickup":
+        return fetch_clickup_ticket(stored["token"], ticket_id)
+    return fetch_jira_ticket(stored.get("site", ""), stored.get("email", ""),
+                             stored["token"], ticket_id)
+
+
+
 # ── story + project files ────────────────────────────────────────────────────
 
 def build_story(run: dict) -> str:
@@ -449,8 +742,18 @@ def build_story(run: dict) -> str:
         acceptance = (data.get("acceptance") or "").strip()
         if acceptance:
             lines += ["", "## Acceptance Criteria", "", acceptance]
-        lines += ["", "## Notes", "",
-                  f"- Submitted through the harness UI at {now_iso()}."]
+        lines += ["", "## Notes", ""]
+        ticket = data.get("ticket")
+        if ticket:
+            label = PROVIDER_LABELS.get(ticket.get("provider", ""), ticket.get("provider", ""))
+            where = f" ({ticket['url']})" if ticket.get("url") else ""
+            lines.append(f"- Fetched from {label} ticket {ticket.get('id')}{where} "
+                         f"at {now_iso()}.")
+            if ticket.get("status"):
+                lines.append(f"- Ticket status: {ticket['status']}")
+            if ticket.get("list"):
+                lines.append(f"- Ticket location: {ticket['list']}")
+        lines.append(f"- Submitted through the harness UI at {now_iso()}.")
         if data.get("url"):
             lines.append(f"- Related site: {data['url']}")
     lines.append("")
@@ -521,6 +824,7 @@ class Run:
             "input": data,
             "mode": mode,
             "provider": provider_snapshot(settings),
+            "integrations": integrations_view(),
             "chain": resolve_chain(settings),
             "project": "ui-" + slugify(data.get("url") or data.get("title") or run_id, run_id)
                        + "-" + suffix,
@@ -867,6 +1171,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             elif path == "/api/settings":
                 self.send_json(settings_view())
+            elif path == "/api/integrations":
+                self.send_json(integrations_view())
+            elif path == "/api/ticket":
+                self.handle_ticket_get(parsed)
             elif path == "/api/runs":
                 self.send_json({"runs": all_runs()})
             elif path.startswith("/api/runs/"):
@@ -886,6 +1194,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.create_run()
             elif path == "/api/settings":
                 self.update_settings()
+            elif path.startswith("/api/integrations/"):
+                self.handle_integration_post(path)
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
                 run = load_run(path.split("/")[3])
                 if not run:
@@ -962,15 +1272,104 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    # -- integrations --------------------------------------------------------
+    def handle_ticket_get(self, parsed) -> None:
+        query = urllib.parse.parse_qs(parsed.query)
+        provider = (query.get("provider") or [""])[0]
+        ticket_id = (query.get("id") or [""])[0]
+        ok, result = fetch_ticket(provider, ticket_id)
+        if not ok:
+            self.send_json(result, 400)
+            return
+        self.send_json({"ticket": result})
+
+    def handle_integration_post(self, path: str) -> None:
+        action = path.rsplit("/", 1)[-1]
+        data = self.body_json()
+        stored = load_integrations()
+
+        if action in ("clickup", "jira"):
+            if action == "clickup":
+                token = (data.get("token") or "").strip()
+                if not token:
+                    self.send_json({"error": "Paste the ClickUp API token."}, 400)
+                    return
+                ok, message = validate_clickup(token)
+                if not ok:
+                    self.send_json({"error": message}, 400)
+                    return
+                stored["clickup"] = {"token": token, "account": message, "since": now_iso()}
+            else:
+                site = jira_site(data.get("site") or "")
+                email = (data.get("email") or "").strip()
+                token = (data.get("token") or "").strip()
+                if not site or not email or not token:
+                    self.send_json({"error": "Jira needs the site URL, the account email "
+                                             "and an API token."}, 400)
+                    return
+                ok, message = validate_jira(site, email, token)
+                if not ok:
+                    self.send_json({"error": message}, 400)
+                    return
+                stored["jira"] = {"site": site, "email": email, "token": token,
+                                  "account": message, "since": now_iso()}
+            connected = [name for name in ("clickup", "jira") if (stored.get(name) or {}).get("token")]
+            if stored.get("active") not in connected:
+                stored["active"] = action
+            save_integrations(stored)
+            self.send_json(integrations_view())
+            return
+
+        if action == "revoke":
+            provider = (data.get("provider") or "").strip().lower()
+            if provider not in PROVIDER_LABELS:
+                self.send_json({"error": "Pick ClickUp or Jira."}, 400)
+                return
+            stored.pop(provider, None)          # the token is gone from disk
+            if stored.get("active") == provider:
+                remaining = [name for name in ("clickup", "jira")
+                             if (stored.get(name) or {}).get("token")]
+                stored["active"] = remaining[0] if remaining else ""
+            save_integrations(stored)
+            JIRA_FIELD_CACHE.clear()
+            self.send_json(integrations_view())
+            return
+
+        if action == "active":
+            provider = (data.get("provider") or "").strip().lower()
+            if provider and not (stored.get(provider) or {}).get("token"):
+                self.send_json({"error": f"{PROVIDER_LABELS.get(provider, provider)} is not connected."}, 400)
+                return
+            stored["active"] = provider if provider in PROVIDER_LABELS else ""
+            save_integrations(stored)
+            self.send_json(integrations_view())
+            return
+
+        self.send_json({"error": "not found"}, 404)
+
     # -- writes --------------------------------------------------------------
     def create_run(self) -> None:
         data = self.body_json()
-        kind = data.get("kind") if data.get("kind") in ("url", "story") else "url"
+        kind = data.get("kind") if data.get("kind") in ("url", "story", "ticket") else "url"
         mode = "ai" if data.get("mode") == "ai" else "deterministic"
         url = (data.get("url") or "").strip()
         story = (data.get("story") or "").strip()
         title = (data.get("title") or "").strip()
         acceptance = (data.get("acceptance") or "").strip()
+
+        ticket = None
+        if kind == "ticket":
+            ok, fetched = fetch_ticket((data.get("provider") or "").strip().lower(),
+                                       (data.get("ticket_id") or "").strip())
+            if not ok:
+                self.send_json({"error": fetched.get("error", "The ticket could not be fetched.")}, 400)
+                return
+            ticket = fetched
+            story = fetched.get("description") or fetched.get("title") or ""
+            acceptance = fetched.get("acceptance") or ""
+            title = fetched.get("title") or title
+            if not url:
+                url = (data.get("url") or "").strip()
 
         if kind == "url":
             if not url:
@@ -986,6 +1385,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "A user story needs a bit more than that — "
                                          "at least a sentence describing who does what."}, 400)
                 return
+            if kind == "ticket" and ticket and len(story) < 20:
+                story = (f"As a user of {ticket.get('list') or 'the product'}, I want "
+                         f"{ticket.get('title')} to work, so that I can get what I came for.")
 
         run_id = f"run-{stamp()}-{secrets.token_hex(2)}"
         settings = load_settings()
@@ -994,6 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
             "story": story,
             "title": title,
             "acceptance": acceptance,
+            "ticket": ticket,
         }, mode, settings)
         with RUNS_LOCK:
             RUNS[run_id] = run
@@ -1071,6 +1474,7 @@ def health() -> dict:
         "model": snapshot.get("model", ""),
         "provider_reason": snapshot.get("reason", ""),
         "ai_ready": snapshot["provider"] != "noop",
+        "integrations": integrations_view(),
         "execution_ready": bool(npx and playwright_pkg),
     }
 

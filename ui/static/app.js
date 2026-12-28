@@ -3,6 +3,8 @@
 const state = {
   health: null,
   settings: null,
+  integrations: null,
+  ticket: null,
   runs: [],
   current: null,
   currentRun: null,
@@ -42,8 +44,12 @@ async function boot() {
   } catch (error) {
     console.error(error);
   }
+  state.integrations = (state.health && state.health.integrations)
+    || await api('/api/integrations').catch(() => null);
   renderHealth();
   renderSettings();
+  renderIntegrations();
+  renderTicketTab();
   await loadRuns();
   const deep = location.hash.match(/^#\/run\/([\w.-]+)(?:\/([\w-]+))?/);
   if (deep) {
@@ -60,13 +66,7 @@ function syncHash() {
 }
 
 function wire() {
-  $$('.tab').forEach((tab) => tab.addEventListener('click', () => {
-    state.kind = tab.dataset.kind;
-    $$('.tab').forEach((t) => t.classList.toggle('active', t === tab));
-    $$('.field[data-kind]').forEach((field) => {
-      field.hidden = field.dataset.kind !== state.kind;
-    });
-  }));
+  $$('.tab').forEach((tab) => tab.addEventListener('click', () => switchKind(tab.dataset.kind)));
 
   $$('.seg').forEach((seg) => seg.addEventListener('click', () => {
     state.mode = seg.dataset.mode;
@@ -87,6 +87,24 @@ function wire() {
   $('#drawerBackdrop').addEventListener('click', () => openDrawer(false));
   $('#settingsForm').addEventListener('submit', saveSettings);
   $('#providerSelect').addEventListener('change', showProviderFields);
+  $('#clickupConnect').addEventListener('click', () => connectIntegration('clickup'));
+  $('#jiraConnect').addEventListener('click', () => connectIntegration('jira'));
+  $('#clickupRevoke').addEventListener('click', () => revokeIntegration('clickup'));
+  $('#jiraRevoke').addEventListener('click', () => revokeIntegration('jira'));
+  $('#fetchTicketBtn').addEventListener('click', fetchTicket);
+  $('#ticketProvider').addEventListener('change', () => {
+    state.ticket = null;
+    renderTicketPreview();
+  });
+}
+
+function switchKind(kind) {
+  if (kind === 'ticket' && !(state.integrations && state.integrations.any_connected)) return;
+  state.kind = kind;
+  $$('.tab').forEach((tab) => tab.classList.toggle('active', tab.dataset.kind === kind));
+  $$('.field[data-kind]').forEach((field) => {
+    field.hidden = field.dataset.kind !== kind;
+  });
 }
 
 function applyTheme(theme) {
@@ -121,6 +139,14 @@ function renderHealth() {
     h.execution_ready ? 'playwright ready' : 'playwright not installed'}</span>`);
   if (h.browser) chips.push(`<span class="chip ok"><span class="dot"></span>${esc(h.browser)}</span>`);
   chips.push(`<span class="chip ${h.k6 ? 'ok' : ''}"><span class="dot"></span>${h.k6 ? 'k6' : 'no k6'}</span>`);
+  const providers = (state.integrations && state.integrations.providers)
+    || (h.integrations && h.integrations.providers) || {};
+  Object.keys(providers).forEach((name) => {
+    const info = providers[name];
+    chips.push(`<span class="chip ${info.connected ? 'ok' : 'muted'}" title="${
+      esc(info.connected ? (info.account || 'connected') : 'not connected')}"><span class="dot"></span>${
+      esc(info.label || name)} ${info.connected ? 'connected' : 'not connected'}</span>`);
+  });
   $('#healthChips').innerHTML = chips.join('');
 }
 
@@ -151,6 +177,185 @@ function showProviderFields() {
   $$('.group[data-provider]').forEach((group) => {
     group.hidden = group.dataset.provider !== provider;
   });
+}
+
+function integrationError(message) {
+  const error = $('#intError');
+  if (!error) return;
+  error.textContent = message || '';
+  error.hidden = !message;
+}
+
+function renderIntegrations() {
+  const ints = state.integrations || { providers: {}, active: '', any_connected: false };
+  const providers = ints.providers || {};
+
+  const paint = (name) => {
+    const info = providers[name] || { connected: false, label: name };
+    const badge = $(`#${name}State`);
+    if (badge) {
+      badge.className = `int-state ${info.connected ? 'ok' : ''}`;
+      const detail = [info.account, info.site].filter(Boolean).join(' · ');
+      badge.innerHTML = `<span class="dot"></span>${info.connected ? 'connected' : 'not connected'}${
+        info.connected && detail ? ` <span class="int-account">${esc(detail)}</span>` : ''}`;
+    }
+    const revoke = $(`#${name}Revoke`);
+    if (revoke) revoke.hidden = !info.connected;
+    const connect = $(`#${name}Connect`);
+    if (connect) connect.textContent = info.connected ? 'Replace token' : 'Connect';
+    return info;
+  };
+
+  const clickup = paint('clickup');
+  const jira = paint('jira');
+  const summary = [];
+  if (clickup.connected) summary.push('ClickUp connected');
+  if (jira.connected) summary.push('Jira connected');
+  $('#intSummary').textContent = summary.length ? summary.join(' · ') : 'nothing connected';
+
+  if (jira.connected) {
+    if (!$('#jiraSite').value) $('#jiraSite').value = jira.site || '';
+    if (!$('#jiraEmail').value) $('#jiraEmail').value = jira.email || '';
+  }
+
+  const connected = ['clickup', 'jira'].filter((name) => (providers[name] || {}).connected);
+  $('#activeProviderField').hidden = connected.length < 2;
+  $('#activeSwitch').innerHTML = connected.map((name) => `
+    <button type="button" class="seg ${ints.active === name ? 'active' : ''}" data-active="${esc(name)}">
+      ${esc((providers[name] || {}).label || name)}</button>`).join('');
+  $$('#activeSwitch .seg').forEach((seg) => seg.addEventListener('click', () => setActiveProvider(seg.dataset.active)));
+}
+
+async function connectIntegration(provider) {
+  integrationError('');
+  const button = $(`#${provider}Connect`);
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const payload = provider === 'clickup'
+      ? { token: $('#clickupToken').value.trim() }
+      : {
+        site: $('#jiraSite').value.trim(),
+        email: $('#jiraEmail').value.trim(),
+        token: $('#jiraToken').value.trim(),
+      };
+    state.integrations = await api(`/api/integrations/${provider}`, {
+      method: 'POST', body: JSON.stringify(payload),
+    });
+    if (provider === 'clickup') $('#clickupToken').value = '';
+    else $('#jiraToken').value = '';
+    renderIntegrations();
+    renderTicketTab();
+    renderHealth();
+  } catch (error) {
+    integrationError(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = $(`#${provider}Revoke`).hidden ? 'Connect' : 'Replace token';
+  }
+}
+
+async function revokeIntegration(provider) {
+  integrationError('');
+  const name = provider === 'clickup' ? 'ClickUp' : 'Jira';
+  if (!confirm(`Revoke ${name}? The token is deleted from this machine.`)) return;
+  try {
+    state.integrations = await api('/api/integrations/revoke', {
+      method: 'POST', body: JSON.stringify({ provider }),
+    });
+    renderIntegrations();
+    renderTicketTab();
+    renderHealth();
+    if (state.kind === 'ticket' && !state.integrations.any_connected) switchKind('url');
+  } catch (error) {
+    integrationError(error.message);
+  }
+}
+
+async function setActiveProvider(provider) {
+  integrationError('');
+  try {
+    state.integrations = await api('/api/integrations/active', {
+      method: 'POST', body: JSON.stringify({ provider }),
+    });
+    renderIntegrations();
+    renderTicketTab();
+  } catch (error) {
+    integrationError(error.message);
+  }
+}
+
+function renderTicketTab() {
+  const ints = state.integrations || {};
+  const providers = ints.providers || {};
+  const connected = ['clickup', 'jira'].filter((name) => (providers[name] || {}).connected);
+  const tab = $('#ticketTab');
+  tab.hidden = connected.length === 0;
+  if (!connected.length) {
+    if (state.kind === 'ticket') switchKind('url');
+    state.ticket = null;
+    renderTicketPreview();
+    return;
+  }
+  $('#ticketProvider').innerHTML = connected.map((name) => `
+    <option value="${esc(name)}" ${ints.active === name ? 'selected' : ''}>${
+      esc((providers[name] || {}).label || name)}</option>`).join('');
+  $('#ticketProvider').hidden = connected.length < 2;
+  if (!['url', 'story', 'ticket'].includes(state.kind)) switchKind('url');
+}
+
+async function fetchTicket() {
+  const error = $('#formError');
+  error.hidden = true;
+  const provider = $('#ticketProvider').value || 'clickup';
+  const id = $('#ticketIdInput').value.trim();
+  if (!id) {
+    error.textContent = 'Paste a ticket id first.';
+    error.hidden = false;
+    return;
+  }
+  const button = $('#fetchTicketBtn');
+  button.disabled = true;
+  button.textContent = 'Fetching…';
+  try {
+    const data = await api(`/api/ticket?provider=${encodeURIComponent(provider)}&id=${encodeURIComponent(id)}`);
+    state.ticket = data.ticket;
+    renderTicketPreview();
+  } catch (err) {
+    state.ticket = null;
+    renderTicketPreview();
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Fetch ticket';
+  }
+}
+
+function renderTicketPreview() {
+  const box = $('#ticketPreview');
+  const ticket = state.ticket;
+  if (!ticket) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  const source = ticket.provider === 'jira' ? 'Jira' : 'ClickUp';
+  box.hidden = false;
+  box.innerHTML = `
+    <div class="ticket-head">
+      <span class="ticket-id">${esc(source)} ${esc(ticket.id)}</span>
+      ${ticket.status ? `<span class="pill">${esc(ticket.status)}</span>` : ''}
+      ${ticket.list ? `<span class="ticket-where">${esc(ticket.list)}</span>` : ''}
+    </div>
+    <p class="ticket-title">${esc(ticket.title)}</p>
+    ${ticket.description ? `<pre class="ticket-body">${esc(ticket.description.slice(0, 900))}</pre>` : ''}
+    ${ticket.acceptance
+      ? `<div class="ticket-ac"><b>Acceptance criteria</b><pre>${esc(ticket.acceptance.slice(0, 700))}</pre></div>`
+      : '<p class="hint">This ticket carries no acceptance criteria — the harness will write them from the description.</p>'}
+    ${ticket.url ? `<a class="ticket-link" href="${esc(ticket.url)}" target="_blank" rel="noopener">Open in ${esc(source)}</a>` : ''}
+  `;
 }
 
 async function saveSettings(event) {
@@ -214,7 +419,16 @@ async function startRun(event) {
   error.hidden = true;
   const payload = { kind: state.kind, mode: state.mode };
 
-  if (state.kind === 'url') {
+  if (state.kind === 'ticket') {
+    payload.provider = $('#ticketProvider').value;
+    payload.ticket_id = $('#ticketIdInput').value.trim();
+    payload.url = $('#ticketUrlInput').value.trim();
+    if (!payload.ticket_id) {
+      error.textContent = 'Paste a ticket id first.';
+      error.hidden = false;
+      return;
+    }
+  } else if (state.kind === 'url') {
     payload.url = $('#urlInput').value.trim();
   } else {
     payload.title = $('#titleInput').value.trim();
@@ -337,6 +551,9 @@ function renderRun() {
         <span class="pill ${esc(run.status)}"><span class="dot"></span>${esc(statusWord(run.status))}</span>
         <span class="pill">${esc(run.mode === 'ai' ? 'AI-assisted' : 'deterministic')}</span>
         <span class="pill" title="${esc(providerText)}">${esc(providerText)}</span>
+        ${run.input && run.input.ticket ? `<span class="pill ticket" title="${esc(run.input.ticket.title || '')}">${
+          esc((run.input.ticket.provider === 'jira' ? 'Jira' : 'ClickUp') + ' ' + run.input.ticket.id)}</span>` : ''}
+        ${integrationPills(run)}
         <span class="pill">${esc(run.stages.filter((s) => s.status === 'completed').length)}/${esc(run.stages.length || 14)} stages</span>
       </div>
       ${notice}
@@ -366,6 +583,17 @@ function renderRun() {
     poll();
   });
   $$('.stage-row').forEach((row) => row.addEventListener('click', () => toggleStage(row.dataset.stage)));
+}
+
+function integrationPills(run) {
+  const live = (state.integrations && state.integrations.providers) || {};
+  const recorded = (run.integrations && run.integrations.providers) || {};
+  const names = Object.keys(live).length ? Object.keys(live) : Object.keys(recorded);
+  return names.map((name) => {
+    const info = live[name] || recorded[name] || {};
+    return `<span class="pill ${info.connected ? 'int-ok' : 'int-off'}">${
+      esc(info.label || name)} ${info.connected ? 'connected' : 'not connected'}</span>`;
+  }).join('');
 }
 
 function renderIntake(run) {

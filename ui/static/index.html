@@ -34,6 +34,7 @@
       <div class="tabs" role="tablist">
         <button class="tab active" data-kind="url" role="tab">Site URL</button>
         <button class="tab" data-kind="story" role="tab">User story</button>
+        <button class="tab" data-kind="ticket" role="tab" id="ticketTab" hidden>Ticket</button>
       </div>
 
       <form id="runForm" autocomplete="off">
@@ -54,6 +55,19 @@
             placeholder="### AC1 — Guest checkout&#10;Given a cart with one item&#10;When I choose guest checkout and pay&#10;Then the order is placed and a confirmation shows"></textarea>
           <label for="storyUrlInput">Site under test <span class="opt">optional</span></label>
           <input id="storyUrlInput" name="story_url" type="text" placeholder="https://example.com" spellcheck="false">
+        </div>
+
+        <div class="field" data-kind="ticket" hidden>
+          <label for="ticketProvider">Ticket from</label>
+          <select id="ticketProvider"></select>
+          <label for="ticketIdInput">Ticket id</label>
+          <input id="ticketIdInput" type="text" placeholder="86a1b2c3d4 or PROJ-123" spellcheck="false">
+          <p class="hint">The title, the description and the acceptance criteria (when the ticket carries them)
+            become the story. The token stays on this machine.</p>
+          <button type="button" class="ghost wide" id="fetchTicketBtn">Fetch ticket</button>
+          <div class="ticket-preview" id="ticketPreview" hidden></div>
+          <label for="ticketUrlInput">Site under test <span class="opt">optional</span></label>
+          <input id="ticketUrlInput" type="text" placeholder="https://example.com" spellcheck="false">
         </div>
 
         <div class="field">
@@ -153,6 +167,58 @@
 
     <button class="primary" type="submit">Save</button>
   </form>
+
+  <section class="integrations" id="integrationsPanel">
+    <div class="drawer-head">
+      <h2>Integrations</h2>
+      <span class="int-summary" id="intSummary">nothing connected</span>
+    </div>
+    <p class="drawer-note">
+      Connect ClickUp or Jira and a run can start from a ticket instead of a pasted story.
+      Tokens are stored on this machine only — never in the repo, never sent back to this page.
+    </p>
+
+    <div class="integration" data-provider="clickup">
+      <div class="integration-head">
+        <span class="int-name">ClickUp</span>
+        <span class="int-state" id="clickupState"><span class="dot"></span>not connected</span>
+      </div>
+      <div class="field">
+        <label for="clickupToken">API token</label>
+        <input id="clickupToken" type="password" placeholder="pk_… paste the personal token" spellcheck="false">
+        <p class="hint">ClickUp → Settings → Apps → API token. Sent as a plain <code>Authorization</code> header.</p>
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="clickupConnect">Connect</button>
+        <button class="ghost small" type="button" id="clickupRevoke" hidden>Revoke</button>
+      </div>
+    </div>
+
+    <div class="integration" data-provider="jira">
+      <div class="integration-head">
+        <span class="int-name">Jira</span>
+        <span class="int-state" id="jiraState"><span class="dot"></span>not connected</span>
+      </div>
+      <div class="field">
+        <label for="jiraSite">Site</label>
+        <input id="jiraSite" type="text" placeholder="https://your-team.atlassian.net" spellcheck="false">
+        <label for="jiraEmail">Account email</label>
+        <input id="jiraEmail" type="text" placeholder="you@company.com" spellcheck="false">
+        <label for="jiraToken">API token</label>
+        <input id="jiraToken" type="password" placeholder="paste the API token" spellcheck="false">
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="jiraConnect">Connect</button>
+        <button class="ghost small" type="button" id="jiraRevoke" hidden>Revoke</button>
+      </div>
+    </div>
+
+    <div class="field" id="activeProviderField" hidden>
+      <label>Which one a run uses</label>
+      <div class="segmented" id="activeSwitch"></div>
+    </div>
+    <p class="form-error" id="intError" hidden></p>
+  </section>
 </aside>
 
 <script src="/static/app.js"></script>
