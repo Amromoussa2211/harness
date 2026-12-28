@@ -808,15 +808,22 @@ class FallbackProvider(LLMProvider):
     def _attempt(self, endpoint: dict, messages: list[dict], **kwargs: Any) -> dict:
         """One call to one model, with a single short backoff retry."""
         label = endpoint.get("label") or endpoint["base_url"]
-        provider = LocalProvider(
-            base_url=endpoint["base_url"],
-            model=endpoint["model"],
-            api_key=endpoint.get("api_key", ""),
-            temperature=self.temperature,
-            timeout_s=self.timeout_s,
-        )
         last: dict = {}
         for attempt in range(2):
+            # Never let one model outlive the walk's budget: the remaining time
+            # is this attempt's deadline, and there is no retry without room.
+            remaining = getattr(self, "_deadline", None)
+            remaining = (remaining - time.time()) if remaining else self.timeout_s
+            if remaining <= 5:
+                return {"error": "the chain budget ran out", "rate_limited": False,
+                        "error_type": "BudgetSpent"}
+            provider = LocalProvider(
+                base_url=endpoint["base_url"],
+                model=endpoint["model"],
+                api_key=endpoint.get("api_key", ""),
+                temperature=self.temperature,
+                timeout_s=min(self.timeout_s, remaining),
+            )
             result = provider.chat_completion(messages, **kwargs)
             error = result.get("error")
             parsed = None if error else parse_json_response(result.get("content", ""))
@@ -826,7 +833,7 @@ class FallbackProvider(LLMProvider):
                 "error": error or "the reply was not JSON",
                 "rate_limited": "429" in str(error) or "rate" in str(error).lower(),
             }
-            if attempt == 0:
+            if attempt == 0 and (self._deadline - time.time()) > self.backoff_s + 10:
                 # A busy free pool is the normal case here: pause and try once more.
                 time.sleep(self.backoff_s * (2 if last["rate_limited"] else 1))
                 print(f"WARNING: {label} model {endpoint['model']} failed ({last['error'][:120]}); retrying once.",
@@ -846,6 +853,7 @@ class FallbackProvider(LLMProvider):
         # Two passes over the whole chain: the free pool is shared, so a stage
         # that hit nothing but 429s a moment ago often succeeds on a second look.
         deadline = time.time() + self.chain_budget_s
+        self._deadline = deadline
         for sweep in range(2):
             if sweep and time.time() >= deadline:
                 print("WARNING: chain budget spent; skipping the second pass.", file=sys.stderr)
