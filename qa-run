@@ -4560,7 +4560,10 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "}",
         "",
         "function saveResults() {",
-        "  const file = path.join(evidenceDir(), 'qa-results.json');",
+        "  // One file per worker: parallel tests must not overwrite each other's records.",
+        "  const worker = (process.env.TEST_PARALLEL_INDEX || process.env.PW_WORKER_INDEX || '0');",
+        "  const token = process.env.QA_RESULT_TOKEN || 'run';",
+        "  const file = path.join(evidenceDir(), 'qa-results-' + token + '-' + worker + '.json');",
         "  const payload = { storyId: process.env.STORY_ID || '', capturedAt: new Date().toISOString(), tests: RESULTS };",
         "  try { fs.writeFileSync(file, JSON.stringify(payload, null, 2)); }",
         "  catch (e) { console.log('could not write qa-results.json:', e.message); }",
@@ -4601,24 +4604,26 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "// Wait for the page to actually be the page: network idle, then the visible",
         "// text stops changing, then two frames without a layout shift.",
         "async function settlePage(page) {",
-        "  // A polling SPA never goes network-idle, so this is a short grace, not the",
-        "  // settle test: the text-stability loop below is what decides the page is ready.",
-        "  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});",
+        "  // Bounded on purpose: a page that keeps re-rendering is still the page. Wait for",
+        "  // a short stillness if it comes, then take what is on screen and let the test's",
+        "  // assertions decide. Nothing may stall on a page that never goes quiet.",
+        "  await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});",
         "  let previous = null;",
         "  let stable = 0;",
-        "  for (let attempt = 0; attempt < 30; attempt += 1) {",
+        "  const deadline = Date.now() + 6000;",
+        "  while (Date.now() < deadline) {",
         "    const text = ((await page.locator('body').innerText().catch(() => '')) || '').trim();",
         "    if (previous !== null && text === previous && text.length > 0) stable += 1;",
         "    else stable = 0;",
         "    previous = text;",
         "    if (stable >= 2) break;",
-        "    await page.waitForTimeout(500);",
+        "    await page.waitForTimeout(400);",
         "  }",
         "  await page.evaluate(() => new Promise((done) => requestAnimationFrame(",
         "    () => requestAnimationFrame(done))));",
         "  const visible = ((await page.locator('body').innerText().catch(() => '')) || '').trim();",
         "  const controls = await page.locator('a, button, input, h1, h2').count();",
-        "  return { text: visible, controls };",
+        "  return { text: visible, controls, still: stable >= 2 };",
         "}",
         "",
         "// Read-only by default: a test may load and read pages, never change them.",
@@ -4961,6 +4966,20 @@ def _run_performance(story_id: str, pages: list[dict]) -> dict:
     (perf_dir / "results.json").write_text(json.dumps(result, indent=2, ensure_ascii=False),
                                            encoding="utf-8")
     return result
+
+
+def _merge_test_records(evidence_dir: Path) -> list[dict]:
+    """Every per-test record in the evidence folder, one per id, from all workers."""
+    merged: dict[str, dict] = {}
+    for path in sorted(evidence_dir.glob("qa-results*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for record in (data.get("tests") or []):
+            if isinstance(record, dict) and record.get("id"):
+                merged[str(record["id"])] = record
+    return sorted(merged.values(), key=lambda r: str(r.get("id")))
 
 
 def _check_k6_available():
@@ -5636,12 +5655,10 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
     # A run whose tests already ran (in shards, or through a leased browser) can be
     # ingested instead of executed again: the records are the result either way.
     reuse_results = os.environ.get("QA_REUSE_RESULTS") == "1"
-    existing_results = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots") / "qa-results.json"
-    if reuse_results and existing_results.is_file():
-        try:
-            recorded = json.loads(existing_results.read_text(encoding="utf-8")).get("tests") or []
-        except (OSError, json.JSONDecodeError):
-            recorded = []
+    evidence_path = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots")
+    existing_results = evidence_path / "qa-results.json"
+    if reuse_results and evidence_path.is_dir():
+        recorded = _merge_test_records(evidence_path)
         if recorded:
             exec_results = [{
                 "status": str(r.get("status") or "failed"),
@@ -5673,6 +5690,15 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
                         # Update the spec path to point to the target copy
                         spec_result["spec_path"] = str(dst)
                         spec_result["spec_file"] = dst.name
+
+                # Another story's spec left in the target directory would run too,
+                # against this story's URL. Only this run's spec may be executed.
+                for stale in target.glob("*.spec.js"):
+                    if stale.name != src.name:
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
 
                 agent = PlaywrightAgent(story_id, project_config, target, adapter)
                 if agent.can_execute():
@@ -6133,13 +6159,7 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
                 exec_lines.append(f"  - {shown}")
 
     # ── Per-test records: what each test did and what it asserted ─────────────
-    test_records: list[dict] = []
-    results_file = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots") / "qa-results.json"
-    try:
-        loaded = json.loads(results_file.read_text(encoding="utf-8"))
-        test_records = [t for t in (loaded.get("tests") or []) if isinstance(t, dict)]
-    except (OSError, json.JSONDecodeError):
-        test_records = []
+    test_records: list[dict] = _merge_test_records(evidence_path)
 
     if test_records:
         story_state = _story_state_dir(story_id)

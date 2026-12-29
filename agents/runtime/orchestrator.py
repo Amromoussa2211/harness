@@ -18,6 +18,7 @@ deterministic tools and the records say a model was not available and why.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -175,8 +176,14 @@ class Orchestrator:
         for line in (review_text or "").splitlines():
             if "reject" not in line.lower():
                 continue
-            named = [name for name in stages if name.replace("-", " ") in line.lower()
-                     or name in line.lower()]
+            lowered = line.lower()
+            # Longest name first, and only one stage per line: "failure-analysis"
+            # contains "analysis", and the finding belongs to the stage it names.
+            named = []
+            for name in sorted(stages, key=len, reverse=True):
+                if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", lowered):
+                    named = [name]
+                    break
             if not named:
                 continue
             reason = line.strip().lstrip("-*# ").strip()[:400]

@@ -95,13 +95,22 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
     add(f"**Report written:** {status.get('updated_at') or status.get('created_at') or ''}")
     recorded = status.get("overall_status", "unknown")
     before_report = [name for name in all_stages if name != "final-report"]
-    finished = all((stages.get(name) or {}).get("status") in ("completed", "skipped")
-                   for name in before_report)
+    # A failing test is a result, not an unfinished stage: execution counts as done
+    # when it recorded results, even though its own status says failed.
+    finished = all(
+        (stages.get(name) or {}).get("status") in ("completed", "skipped")
+        or (name == "execution" and (stages.get(name) or {}).get("status") == "failed"
+            and tests)
+        for name in before_report)
     no_model = not modelled
     if finished and no_model:
         add(f"**Status:** the run completed all {len(before_report)} stages plus this "
             "report, on deterministic tools only, because no model answered "
             "(the free-model daily quota is used up).")
+    elif finished and failed:
+        add(f"**Status:** the run completed all {len(before_report)} stages plus this "
+            f"report. {len(failed)} of {len(tests)} tests failed; section 3 shows what each "
+            "test asserted and what went wrong.")
     elif finished:
         add(f"**Status:** the run completed all {len(before_report)} stages plus this "
             f"report. {len(modelled)} stage(s) had a model answer; the rest ran on their "
