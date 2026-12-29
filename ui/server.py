@@ -1808,6 +1808,41 @@ class Run:
                 self.log(f"Run failed: {exc}")
                 self.set_status("failed", str(exc))
 
+    def resume_after_restart(self) -> None:
+        """Carry on from the last completed stage instead of starting over."""
+        self.cancelled = False
+        self.state["status"] = "running"
+        self.state["error"] = ""
+        self.log("Resuming after an interruption.")
+        self.save()
+        threading.Thread(target=self._resume_worker, daemon=True).start()
+
+    def _clear_stale_stage(self) -> None:
+        """A stage the dead process was in the middle of is pending again, not running."""
+        path = STORY_ROOT / self.state["story_id"] / "stage-status.json"
+        data = read_json(path)
+        if not data:
+            return
+        changed = []
+        for name, info in (data.get("stages") or {}).items():
+            if str(info.get("status")) in ("in_progress", "running"):
+                info["status"] = "pending"
+                info["started_at"] = None
+                changed.append(name)
+        if changed:
+            write_json(path, data)
+            self.log("Reset a stage that was mid-run when the process died: "
+                     + ", ".join(changed))
+
+    def _resume_worker(self) -> None:
+        self._clear_stale_stage()
+        with RUN_QUEUE:
+            try:
+                self._proceed_locked()
+            except Exception as exc:
+                self.log(f"Run failed: {exc}")
+                self.set_status("failed", str(exc))
+
     def resume_without_credentials(self) -> None:
         """Carry on without signing in, and say what that leaves untested."""
         wall = self.state.get("auth_wall") or {}
@@ -1952,7 +1987,15 @@ class Run:
             text = design.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return
-        rows = [line for line in text.splitlines() if line.startswith("| TC-")]
+        # Count design rows only: the traceability table repeats each id without a
+        # priority, and counting both double-counts every scenario.
+        rows = []
+        for line in text.splitlines():
+            if not line.startswith("| TC-"):
+                continue
+            cells = [cell.strip() for cell in line.split("|")]
+            if len(cells) > 3 and re.fullmatch(r"P[0-3]", cells[2] or ""):
+                rows.append(line)
         if not rows:
             return
         coverage["scenarios"] = len(rows)
@@ -2143,6 +2186,23 @@ def reset_run_state(include_saved_projects: bool = False) -> dict:
     return deleted
 
 
+def mark_interrupted_runs() -> None:
+    """A run whose process died is not still running: say so, and keep it resumable."""
+    if not RUNS_DIR.is_dir():
+        return
+    for folder in RUNS_DIR.iterdir():
+        data = read_json(folder / "run.json")
+        if not data or data.get("status") not in ("queued", "intake", "exploring", "running"):
+            continue
+        data["status"] = "interrupted"
+        data["error"] = data.get("error") or ""
+        data.setdefault("log", []).append(
+            f"{datetime.now().strftime('%H:%M:%S')}  Interrupted: the process that was "
+            "running this stopped. Resume to carry on from the last completed stage.")
+        del data["log"][:-400]
+        write_json(folder / "run.json", data)
+
+
 def load_run(run_id: str) -> Run | None:
     with RUNS_LOCK:
         run = RUNS.get(run_id)
@@ -2292,6 +2352,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_project_post(path)
             elif path.startswith("/api/integrations/"):
                 self.handle_integration_post(path)
+            elif path.startswith("/api/runs/") and path.endswith("/resume"):
+                run = load_run(path.split("/")[3])
+                if not run:
+                    self.send_json({"error": "no such run"}, 404)
+                    return
+                if run.state["status"] not in ("interrupted", "stopped", "failed"):
+                    self.send_json({"error": "this run is not interrupted"}, 409)
+                    return
+                run.resume_after_restart()
+                self.send_json({"ok": True})
             elif path.startswith("/api/runs/") and path.endswith("/credentials"):
                 run = load_run(path.split("/")[3])
                 if not run:
@@ -2704,6 +2774,8 @@ def health() -> dict:
 
 
 def main() -> None:
+    mark_interrupted_runs()
+
     parser = argparse.ArgumentParser(description="QA Harness UI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
