@@ -124,7 +124,8 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
     add("## 1. What this run did")
     add("")
     done = [name for name in before_report
-            if (stages.get(name) or {}).get("status") in ("completed", "skipped")]
+            if (stages.get(name) or {}).get("status") in ("completed", "skipped")
+            or (name == "execution" and tests)]
     add(f"- **Stages completed:** {len(done)} of {len(before_report)} "
         "(this report is the fourteenth)")
     add(f"- **Tests designed and run:** {len(tests)}")

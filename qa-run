@@ -4726,11 +4726,41 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
             "",
         ])
 
+    # Each test is about one page. Resolve that page from the test's own text, and
+    # read what the page shows from the crawl, so the assertions are about that page.
+    crawl_pages = [p for p in (_crawl_artifact(story_id).get("pages") or [])
+                   if isinstance(p, dict)]
+
+    def page_for(text: str):
+        found = _re.search(r"https?://[^\s)\]|,]+", text or "")
+        if found:
+            url = found.group(0).rstrip(".,);")
+            for page in crawl_pages:
+                if str(page.get("url")) == url:
+                    return page, url
+            return None, url
+        route = _re.search(r"(?<![\w.])/([A-Za-z][\w\-]*(?:[/?#][^\s,)\"]*)?)", text or "")
+        if route and base_url:
+            path = "/" + route.group(1).rstrip(".,);")
+            url = base_url.rstrip("/") + path
+            for page in crawl_pages:
+                if str(page.get("url", "")).rstrip("/") == url.rstrip("/"):
+                    return page, url
+            return None, url
+        return (crawl_pages[0] if crawl_pages else None), (base_url or "")
+
     for block in test_blocks:
         safe_name = block["name"]
         sid = block["id"]
         desc = block["desc"]
         is_api = block["type"] == "api"
+        page_info, page_url = page_for(f"{block['name']} {desc}")
+        page_headings = [h.get("text") if isinstance(h, dict) else str(h)
+                         for h in ((page_info or {}).get("headings") or [])]
+        page_headings = [h for h in page_headings if h]
+        page_heading = page_headings[0] if page_headings else ""
+        page_forms = len((page_info or {}).get("forms") or [])
+        page_links = len((page_info or {}).get("links") or [])
         lines.extend([
             "",
             f"// Test: {safe_name} ({sid}) — {'API' if is_api else 'E2E'}",
@@ -4748,11 +4778,9 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
             # One test per story, driven by the page that story is about.
             # No demo values: the URL comes from the story, and the title check
             # asks only that the page has a title at all.
-            target = base_url or ""
-            found = _re.search(r"https?://[^\s)\]]+", desc or "")
-            if found:
-                target = found.group(0).rstrip(".,)")
+            target = page_url or base_url or ""
             target_literal = json.dumps(target)
+            heading_literal = json.dumps(page_heading)
             name_literal = json.dumps(safe_name)
             sid_literal = json.dumps(sid)
             lines.extend([
@@ -4769,6 +4797,25 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                 f"      if (!visible) throw new Error('the body is not visible');",
                 f"      return 'visible';",
                 f"    }});",
+                f"    await check(record, 'the page is the one this test is about',",
+                f"      'the address bar is ' + {target_literal}, async () => {{",
+                f"      const here = page.url();",
+                f"      if (!here.startsWith({target_literal})) throw new Error('the browser is on ' + here);",
+                f"      return here;",
+                f"    }});",
+                f"    if ({heading_literal}) {{",
+                f"      await check(record, 'the page shows its own heading', 'the heading ' + {heading_literal}, async () => {{",
+                f"        const wanted = {heading_literal}.replace(/\\s+/g, ' ').trim();",
+                f"        // A routed SPA renders after the load event: give its own heading time",
+                f"        // to appear, then fail on what is actually there.",
+                f"        for (let attempt = 0; attempt < 20; attempt += 1) {{",
+                f"          const text = ((await page.locator('body').innerText().catch(() => '')) || '').replace(/\\s+/g, ' ');",
+                f"          if (text.includes(wanted)) return 'the page shows ' + wanted;",
+                f"          await page.waitForTimeout(500);",
+                f"        }}",
+                f"        throw new Error('the heading is not on the page after 10s');",
+                f"      }});",
+                f"    }}",
                 f"    await check(record, 'the page has a title', 'a title of at least one character', async () => {{",
                 f"      const title = await page.title();",
                 f"      if (!title.length) throw new Error('the title is empty');",
@@ -4780,6 +4827,14 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                 f"      'more than 40 characters of text, or at least one control', async () => {{",
                 f"      if (!(settled.text.length > 40 || settled.controls > 0)) throw new Error('the page is still a loading screen');",
                 f"      return settled.text.length + ' characters, ' + settled.controls + ' controls';",
+                f"    }});",
+                f"    await check(record, 'the page shows the controls it has',",
+                f"      'the page keeps its own structure', async () => {{",
+                f"      const links = await page.locator('a[href]').count();",
+                f"      const fields = await page.locator('input:visible, textarea:visible, select:visible').count();",
+                f"      if ({page_links} >= 3 && links < 3) throw new Error('the page shows only ' + links + ' link(s)');",
+                f"      if ({page_forms} > 0 && fields === 0) throw new Error('the form this page had is not there');",
+                f"      return links + ' link(s), ' + fields + ' field(s)';",
                 f"    }});",
                 f"    const shot = path.join(evidenceDir(), '{sid}-pass.png');",
                 f"    await page.screenshot({{ path: shot }});",

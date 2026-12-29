@@ -1333,7 +1333,10 @@ def expand_stories(stories: list[dict], crawl: dict) -> tuple[list[dict], dict]:
         if not page.get("ok") or not url:
             continue
         label = _page_label(url)
-        headings = page.get("headings") or []
+        # render.js reports headings as objects; the urllib fallback reports strings.
+        headings = [h.get("text") if isinstance(h, dict) else str(h)
+                    for h in (page.get("headings") or [])]
+        headings = [h for h in headings if h]
         if headings and not taken(f"{label} shows its heading"):
             stories.append({
                 "id": "", "priority": "P2",
