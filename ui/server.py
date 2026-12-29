@@ -2012,6 +2012,16 @@ class Run:
                 cmd, cwd=str(ROOT), env=env,
                 capture_output=True, text=True, timeout=900,
             )
+            # The spec writes a picture for every test it runs; keep the passing ones
+            # with the run's evidence so a report can show what was actually seen.
+            pass_shots = WORKSPACE_DIR / "screenshots"
+            if pass_shots.is_dir():
+                for shot in pass_shots.glob("*-pass.png"):
+                    target = evidence / shot.name
+                    try:
+                        shutil.copyfile(shot, target)
+                    except OSError:
+                        pass
         except subprocess.TimeoutExpired:
             return 1, "", "qa-run timed out after 900 seconds"
         out, err = proc.stdout or "", proc.stderr or ""

@@ -1075,7 +1075,7 @@ def _execute_ai_specification(stage_name, story_id, story_source, project_config
     return "completed", [str(art_path)]
 
 
-def _ai_scenario_batches(story_source: str, site_facts: str, limit: int = 8) -> list[dict]:
+def _ai_scenario_batches(story_source: str, site_facts: str, limit: int = 4) -> list[dict]:
     """One small ask per page or flow, instead of one giant answer for the site.
 
     A long answer is what a free model truncates, and a truncated answer is not JSON.
@@ -1133,6 +1133,11 @@ def _run_designer_in_batches(engine, spec_text: str, grill_text: str, project_co
     except ValueError:
         total_budget = 240.0
     deadline = time.time() + total_budget
+    # A short answer is a parseable answer: cap what one page may write.
+    try:
+        engine.config.max_tokens = int(os.environ.get("AI_BATCH_MAX_TOKENS", "900"))
+    except (AttributeError, ValueError):
+        pass
     for batch in batches:
         if time.time() >= deadline:
             attempts.append({"page": batch["heading"], "ok": False, "model": "",
@@ -2840,7 +2845,11 @@ def _execute_risk(stage_name, story_id, story_source, project_config,
 
     # Application under test risk
     discovery_has_app_risk = any("application" in r.lower() and ("no " in r.lower() or "not " in r.lower()) for r in extract_items(discovery_risks_text))
-    if discovery_has_app_risk or not discovery_sections.get("Application Architecture", ""):
+    # A run that was given a live URL has an application under test, whatever the
+    # repository looks like: saying otherwise in the report contradicts the run.
+    has_live_target = bool(str(project_config.get("app_url") or "").strip())
+    if not has_live_target and (discovery_has_app_risk
+                                or not discovery_sections.get("Application Architecture", "")):
         technical_risks.append((
             "No application under test detected",
             "Discovery report — no application source code or running application found in the repository.",
@@ -4436,6 +4445,8 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                 f"  await expect(page.locator('body')).toBeVisible();",
                 f"  const title = await page.title();",
                 f"  expect(title.length, 'the page should have a title').toBeGreaterThan(0);",
+                f"  await page.waitForLoadState('networkidle', {{ timeout: 8000 }}).catch(() => {{}});",
+                f"  await page.waitForTimeout(600);",
                 f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
                 f"  console.log('Test {sid}: PASSED — the page loaded and has a title');",
                 f"}});",
@@ -6624,7 +6635,8 @@ def _execute_final_report(stage_name, story_id, story_source, project_config,
             "",
         ]
         if totals["duration"]:
-            lines += [f"**Playwright duration:** {totals['duration']}", ""]
+            lines += [f"**Playwright run, as the runner reported it:** {totals['duration']}",
+                      ""]
         if tests:
             lines += ["| Test | Status | What the runner reported | Evidence |",
                       "|------|--------|--------------------------|----------|"]
