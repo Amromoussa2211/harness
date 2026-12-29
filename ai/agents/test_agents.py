@@ -45,12 +45,22 @@ Rules:
 - Include happy path + negative + edge cases
 - Mark what makes each scenario distinct
 
-Cover:
-- Happy path (primary success scenario)
-- Negative paths (invalid inputs, error conditions)
-- Edge cases (boundary values, extremes)
-- Error handling (timeouts, failures)
-- State transitions (retry, partial success)
+Cover, for EVERY page and EVERY flow the site facts list:
+- Positive: the page or flow does what it is for
+- Negative: the input the page should refuse, submitted
+- Edge: the awkward but legal case for that same control (empty, very long, wrong shape,
+  whitespace, double submit)
+
+Grounding rules, which matter more than the count:
+- Every scenario names the page it runs on and the control it touches, using only pages
+  and controls listed in the site facts.
+- Never invent a field, a button, a URL or an expected message the site facts do not show.
+- If a control carries no readable name, the scenario may still exist but must say that
+  the control cannot be addressed reliably yet.
+- A scenario that cannot be grounded in the site facts must not be written; say what was
+  missing in "gaps" instead.
+- Do not pad with near-duplicates. Two scenarios that differ only in wording are one
+  scenario.
 
 Output must be valid JSON:
 {
@@ -93,6 +103,7 @@ Output must be valid JSON:
 
         spec = find_block("specification")
         grill = find_block("grill")
+        site = find_block("site_facts")
 
         system = self.build_system_prompt()
         return f"""{system}
@@ -103,7 +114,12 @@ Output must be valid JSON:
 === GRILL ===
 {grill if grill else "No grill results available."}
 
-Design test scenarios from these specifications.
+=== SITE FACTS (what the crawl actually saw) ===
+{site if site else "No crawl facts were passed to this stage."}
+
+Design test scenarios from these specifications and these site facts. Work page by page
+and flow by flow, positive, negative and edge for each, and ground every scenario in a
+page or control that appears above.
 """
 
     def validate_output(self, obj: dict) -> tuple[bool, list[str]]:

@@ -215,10 +215,11 @@ class AIEngine:
         return self.run_agent("specification", ctx, "specification.result")
 
     def run_test_designer(self, specification_text: str, grill_text: str,
-                          project_config: dict) -> AgentResponse:
+                          project_config: dict, site_facts: str = "") -> AgentResponse:
         """Run the Test Designer agent."""
         cb = ContextBuilder(self.shared_state_base, self.project_dir)
-        ctx = cb.build_test_design_context(specification_text, grill_text, project_config)
+        ctx = cb.build_test_design_context(specification_text, grill_text, project_config,
+                                           site_facts)
         ctx.story_id = self.run_id
         ctx.project_name = "playwriteAdvanced"
         self.save_context(ctx, "test_designer.context")

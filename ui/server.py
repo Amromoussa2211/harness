@@ -779,7 +779,7 @@ def save_run_credentials(site: str, login_page: str, username: str, secret: str,
     return entry
 
 
-def attempt_login(project: dict, code: str = "") -> dict:
+def attempt_login(project: dict, code: str = "", screen_code: bool = False) -> dict:
     """Sign in once with the project's credentials and keep the session."""
     if not project or not project.get("secret"):
         return {}
@@ -792,6 +792,8 @@ def attempt_login(project: dict, code: str = "") -> dict:
     env["QA_AUTH_DIR"] = str(WORKSPACE_DIR / ".auth")
     if code:
         env["QA_LOGIN_CODE"] = code
+    if screen_code:
+        env["QA_LOGIN_SCREEN_CODE"] = "1"
     if project.get("base_url"):
         env["QA_LOGIN_URL"] = project["base_url"]
     try:
@@ -1819,18 +1821,19 @@ class Run:
         self.save()
         self.resume()
 
-    def provide_credentials(self, username: str, password: str, code: str = "") -> dict:
+    def provide_credentials(self, username: str, password: str, code: str = "",
+                            screen_code: bool = False) -> dict:
         """Store the sign-in details, use them once, then continue the run."""
         site = site_origin(self.state["input"].get("url") or "")
         wall = self.state.get("auth_wall") or {}
         project = save_run_credentials(site, wall.get("login_page") or site,
-                                       username, password,
+                                       username, password or ("screen-code" if screen_code else ""),
                                        (self.state.get("input") or {}).get("project_id") or "")
         self.state.setdefault("input", {})["project_id"] = project["id"]
         self.state["project_ref"] = {key: value for key, value in project.items()
                                      if key != "secret"}
         self.log("Signing in with the details just entered")
-        login = attempt_login(project, code=code)
+        login = attempt_login(project, code=code, screen_code=screen_code)
         self.state["login"] = login
         self.save()
         if not login.get("ok"):
@@ -1883,7 +1886,10 @@ class Run:
         self.set_status("running")
         self.log(f"Story {self.state['story_id']} · mode {self.state['mode']}")
         stages = workflow_stages()
-        for _ in range(len(stages) + 4):
+        # Each pass runs one deterministic stage and, in AI mode, the AI stage that
+        # follows it: the loop must be long enough for both or the AI test design is
+        # silently never reached.
+        for _ in range(len(stages) * 2 + 6):
             if self.cancelled:
                 self.log("Stopped by the user.")
                 self.set_status("stopped")
@@ -1937,6 +1943,26 @@ class Run:
             if line.strip():
                 self.log("stderr: " + line.strip())
         return proc.returncode, out, err
+
+    def refresh_coverage(self) -> None:
+        """Keep the count explained, including when the model wrote the scenarios."""
+        coverage = self.state.get("coverage") or {}
+        design = STORY_ROOT / self.state["story_id"] / "test-design" / "output.md"
+        try:
+            text = design.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        rows = [line for line in text.splitlines() if line.startswith("| TC-")]
+        if not rows:
+            return
+        coverage["scenarios"] = len(rows)
+        model_written = "written by the model" in text
+        coverage["scenario_source"] = "model" if model_written else "rules"
+        if model_written:
+            coverage["model_scenarios"] = len(rows)
+            coverage["rule_scenarios"] = coverage.get("added_by_rules", 0)
+        self.state["coverage"] = coverage
+        self.save()
 
     def sync_stages(self) -> None:
         """Mirror shared-state/<story>/stage-status.json into the run state."""
@@ -2024,6 +2050,7 @@ class Run:
 
     def finish(self) -> None:
         self.sync_stages()
+        self.refresh_coverage()
         if self.state["final_report"]:
             self.log("Final report written.")
             self.set_status("done")
@@ -2277,11 +2304,14 @@ class Handler(BaseHTTPRequestHandler):
                 username = (body.get("username") or "").strip()
                 password = body.get("password") or ""
                 code = (body.get("code") or "").strip()
-                if not username or (not password and not code):
-                    self.send_json({"error": "a username is needed, plus a password or a "
-                                             "one-time code"}, 400)
+                screen_code = bool(body.get("screen_code"))
+                if not username or (not password and not code and not screen_code):
+                    self.send_json({"error": "a username is needed, plus a password, a "
+                                             "one-time code, or the site showing the code "
+                                             "on screen"}, 400)
                     return
-                self.send_json(run.provide_credentials(username, password, code))
+                self.send_json(run.provide_credentials(username, password, code,
+                                                       screen_code))
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
                 run = load_run(path.split("/")[3])
                 if run and run.state["status"] == "awaiting_credentials":

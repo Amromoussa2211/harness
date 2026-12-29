@@ -349,7 +349,7 @@ When exact values are not specified (error messages, URLs), mark as 'TO_BE_DEFIN
         )
 
     def build_test_design_context(self, specification_text: str, grill_text: str,
-                                  project_config: dict) -> AgentContext:
+                                  project_config: dict, site_facts: str = "") -> AgentContext:
         """Context for the Test Designer Agent."""
         blocks = [
             self._block("specification", specification_text, "specification/output.md"),
@@ -357,6 +357,8 @@ When exact values are not specified (error messages, URLs), mark as 'TO_BE_DEFIN
             self._block("project_config", json.dumps(project_config, indent=2),
                        "project.yaml"),
         ]
+        if site_facts:
+            blocks.append(self._block("site_facts", site_facts, "site-facts.md"))
         return AgentContext(
             story_id="",
             project_name=project_config.get("project", {}).get("name", "unknown"),
