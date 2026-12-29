@@ -1,0 +1,120 @@
+# Who runs each stage.
+#
+# workflow-stages.json still owns the stage list and its order. This file says,
+# for every one of those stages: which agent owns it, where its prompt lives,
+# which tools it may use, which earlier stages it is given as context, and
+# which model role it runs on when a model is available at all.
+#
+# The tool names are an allowlist. The orchestrator will not run a stage whose
+# tool is not listed here, and a stage agent cannot reach a tool that belongs to
+# another stage.
+
+version: 2
+
+orchestrator:
+  name: qa-orchestrator
+  prompt: agents/orchestrator/AGENT.md
+  model_role: strong
+  # How many times a stage may be sent back before the orchestrator records the
+  # finding instead of asking again.
+  max_attempts: 2
+
+stages:
+
+  story-intake:
+    agent: story-intake
+    prompt: agents/stages/story-intake/AGENT.md
+    tools: [read_story_file, read_project_config, write_artifact]
+    needs: []
+    model_role: cheap
+
+  discovery:
+    agent: discovery
+    prompt: agents/stages/discovery/AGENT.md
+    tools: [crawl_site, read_crawl, write_artifact]
+    needs: [story-intake]
+    model_role: cheap
+
+  analysis:
+    agent: analyst
+    prompt: agents/stages/analysis/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [story-intake, discovery]
+    model_role: cheap
+
+  grill:
+    agent: qa-grill
+    prompt: agents/stages/grill/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [discovery, analysis]
+    model_role: cheap
+
+  risk:
+    agent: risk-analyst
+    prompt: agents/stages/risk/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [discovery, analysis, grill]
+    model_role: cheap
+
+  architecture:
+    agent: test-architect
+    prompt: agents/stages/architecture/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [analysis, grill, risk]
+    model_role: cheap
+
+  specification:
+    agent: qa-spec
+    prompt: agents/stages/specification/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [analysis, grill, risk, architecture]
+    model_role: cheap
+
+  test-design:
+    agent: test-designer
+    prompt: agents/stages/test-design/AGENT.md
+    tools: [read_artifact, write_artifact]
+    needs: [specification, grill, discovery]
+    model_role: cheap
+
+  delegation:
+    agent: delegator
+    prompt: agents/stages/delegation/AGENT.md
+    tools: [list_specialists, assign_scenarios, write_artifact]
+    needs: [test-design, architecture]
+    model_role: cheap
+
+  execution:
+    agent: executor
+    prompt: agents/stages/execution/AGENT.md
+    tools: [generate_spec, run_playwright, collect_screenshots, write_artifact]
+    needs: [delegation, test-design]
+    model_role: cheap
+
+  failure-analysis:
+    agent: failure-analyst
+    prompt: agents/stages/failure-analysis/AGENT.md
+    tools: [read_artifact, read_test_records, write_artifact]
+    needs: [execution, test-design]
+    model_role: cheap
+
+  review:
+    agent: independent-reviewer
+    prompt: agents/stages/review/AGENT.md
+    tools: [read_artifact, read_stage_records, reject_stage, write_artifact]
+    needs: [all]
+    model_role: strong
+
+  evidence:
+    agent: evidence-collector
+    prompt: agents/stages/evidence/AGENT.md
+    tools: [collect_files, read_test_records, write_artifact]
+    needs: [execution, failure-analysis]
+    model_role: cheap
+
+  final-report:
+    agent: report-writer
+    prompt: agents/stages/final-report/AGENT.md
+    tools: [read_artifact, read_stage_records, read_test_records, write_artifact]
+    needs: [all]
+    model_role: strong

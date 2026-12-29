@@ -1773,6 +1773,17 @@ class Run:
         (project_dir / "stories").mkdir(parents=True, exist_ok=True)
         (project_dir / "project.yaml").write_text(build_project_yaml(self.state), encoding="utf-8")
         self.story_path.write_text(build_story(self.state), encoding="utf-8")
+        # The crawl is an artifact of the run, not only a UI detail: every stage
+        # agent reads it so the pipeline can talk about the site's own pages.
+        crawl = self.state.get("crawl") or {}
+        if crawl:
+            state_dir = STORY_ROOT / self.state["story_id"]
+            state_dir.mkdir(parents=True, exist_ok=True)
+            write_json(state_dir / "crawl.json", {
+                **crawl,
+                "signed_in": bool(self.state.get("login", {}).get("ok")),
+                "run_id": self.id,
+            })
 
     # -- driving qa-run ------------------------------------------------------
     def start(self) -> None:

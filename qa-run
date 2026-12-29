@@ -37,6 +37,15 @@ try:
 except ImportError:
     SKILL_SELECTOR_AVAILABLE = False
 
+# ── Stage agents and the orchestrator ───────────────────────────────────────
+
+try:
+    from agents.runtime.orchestrator import Orchestrator
+    from agents.runtime import report as report_builder
+    ORCHESTRATOR_AVAILABLE = True
+except Exception:  # a missing agent layer must not stop the deterministic harness
+    ORCHESTRATOR_AVAILABLE = False
+
 # ── Specialist Agents ────────────────────────────────────────────────────────
 
 try:
@@ -1891,6 +1900,61 @@ def _execute_story_intake(stage_name, story_id, story_source, project_config,
 # ── Stage 2: Discovery ─────────────────────────────────────────────────────
 
 
+def _crawl_artifact(story_id: str) -> dict:
+    """The crawl the run wrote, if it wrote one."""
+    try:
+        return json.loads((_story_state_dir(story_id) / "crawl.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _site_section(story_id: str, story_source: str) -> list[str]:
+    """What the site itself shows, from the crawl. Empty when there was no crawl."""
+    crawl = _crawl_artifact(story_id)
+    pages = [p for p in (crawl.get("pages") or []) if isinstance(p, dict)]
+    if not pages:
+        return []
+    answered = [p for p in pages if p.get("ok")]
+    lines = [
+        "## What the site itself shows",
+        "",
+        f"The crawl followed the site's own links and reached {len(pages)} page(s); "
+        f"{len(answered)} answered. "
+        + ("The run was signed in, so pages behind the login were reachable."
+           if crawl.get("signed_in") else
+           "The run was not signed in, so pages behind a login were not reached."),
+        "",
+        "| Page | Title | Heading | Links | Status |",
+        "|------|-------|---------|-------|--------|",
+    ]
+    for page in pages:
+        headings = page.get("headings") or []
+        first = str(headings[0]) if headings else "(no heading)"
+        lines.append(f"| {page.get('url', '')} | {str(page.get('title') or '')[:40]} "
+                     f"| {first[:40]} | {page.get('links', 0)} | {page.get('status', '')} |")
+    flows = [f for f in (crawl.get("flows") or []) if isinstance(f, dict)]
+    if flows:
+        lines += ["", "**Forms the site exposes, and what they ask for:**", ""]
+        for flow in flows:
+            fields = []
+            for field in flow.get("fields") or []:
+                if not isinstance(field, dict):
+                    continue
+                label = (field.get("label") or field.get("name") or field.get("id")
+                         or field.get("placeholder") or "")
+                fields.append(str(label))
+            lines.append(f"- {flow.get('page', '')}: "
+                         + (", ".join(fields) if fields else "no named fields"))
+    unreached = [p for p in pages if not p.get("ok")]
+    if unreached:
+        lines += ["", "**Pages that did not answer:**", ""]
+        for page in unreached:
+            lines.append(f"- {page.get('url', '')}: {page.get('error') or page.get('status')}")
+    lines += ["", "---", ""]
+    return lines
+
+
 def _execute_discovery(stage_name, story_id, story_source, project_config,
                        project_name, project_dir, stage_status):
     """Stage 2: Discovery — inspect the project and produce a discovery report.
@@ -1913,6 +1977,9 @@ def _execute_discovery(stage_name, story_id, story_source, project_config,
         "",
         "---",
         "",
+    ]
+    discovery_lines.extend(_site_section(story_id, story_source))
+    discovery_lines.extend([
         "## 1. Technology Stack",
         "",
         f"- **Test automation framework:** {project_config.get('automation', {}).get('framework', 'Not specified')}",
@@ -1939,7 +2006,7 @@ def _execute_discovery(stage_name, story_id, story_source, project_config,
         "",
         "## 4. API Architecture",
         "",
-    ]
+    ])
     api = project_config.get("api", {})
     if api.get("rest"):
         discovery_lines.append("- **REST API:** Yes (declared in project adapter).")
@@ -2666,6 +2733,82 @@ def _execute_grill(stage_name, story_id, story_source, project_config,
 # ── Stage 5: Risk Analysis ─────────────────────────────────────────────────
 
 
+def _site_risks(story_id: str) -> list[str]:
+    """Risks this run's own crawl establishes, rather than risks a template assumes."""
+    crawl = _crawl_artifact(story_id)
+    pages = [p for p in (crawl.get("pages") or []) if isinstance(p, dict)]
+    if not pages:
+        return []
+    lines: list[str] = []
+    reached = [p for p in pages if p.get("ok")]
+    broken = [p for p in pages if not p.get("ok")]
+    forms = [f for f in (crawl.get("flows") or []) if isinstance(f, dict)]
+    unnamed = [f for f in forms
+               if not any((field or {}).get("label") or (field or {}).get("name")
+                          for field in (f.get("fields") or []) if isinstance(field, dict))]
+    behind_login = [p for p in pages if "/account" in str(p.get("url", ""))]
+
+    if crawl.get("signed_in") and behind_login:
+        lines.append(
+            "- **TR-A: the tests depend on a saved session (Severity: High)** — the page at "
+            f"{behind_login[0].get('url')} was only reachable because this run was signed in. "
+            "When that session expires the run cannot reach it, and the tests that cover it "
+            "will fail for a reason that is not a product defect.")
+    if unnamed:
+        lines.append(
+            f"- **TR-B: {len(unnamed)} form(s) ask for something the harness cannot name "
+            "(Severity: Medium)** — "
+            + ", ".join(str(f.get("page", "")) for f in unnamed[:4])
+            + ". No test can assert what those forms do until a human names the fields.")
+    if broken:
+        lines.append(
+            f"- **TR-C: {len(broken)} page(s) did not answer (Severity: High)** — "
+            + ", ".join(f"{p.get('url')} ({p.get('error') or p.get('status')})"
+                        for p in broken[:4])
+            + ". Anything behind them is untested in this run.")
+    if len(reached) < len(pages):
+        lines.append(
+            f"- **TR-D: {len(pages) - len(reached)} of {len(pages)} crawled page(s) did not "
+            "load (Severity: Medium)** — coverage is smaller than the site.")
+    if not broken and reached:
+        lines.append(
+            f"- **TR-E: all {len(reached)} crawled page(s) answered (Severity: Low)** — "
+            "the site was reachable throughout this run, so a failure in it is a product "
+            "or test problem, not an outage.")
+    return lines
+
+
+def _site_architecture(story_id: str) -> list[str]:
+    """The pages this run will actually drive, and what can be asserted on each."""
+    crawl = _crawl_artifact(story_id)
+    pages = [p for p in (crawl.get("pages") or []) if isinstance(p, dict)]
+    if not pages:
+        return []
+    lines = [
+        "## 1. The pages this run drives",
+        "",
+        "| Page | What can be asserted from here |",
+        "|------|-------------------------------|",
+    ]
+    for page in pages:
+        headings = page.get("headings") or []
+        parts = []
+        if headings:
+            parts.append(f"heading \"{str(headings[0])[:30]}\"")
+        if page.get("title"):
+            parts.append("the document title")
+        if page.get("forms"):
+            parts.append(f"{page['forms']} form(s)")
+        if page.get("links"):
+            parts.append(f"{page['links']} link(s) to follow")
+        lines.append(f"| {page.get('url', '')} | "
+                     + ("; ".join(parts) if parts else "only that the page answers") + " |")
+    lines += ["", f"All {len(pages)} page(s) are reached with the same browser layer "
+                  "(Playwright); nothing here needs an API or a database layer.",
+              "", "---", ""]
+    return lines
+
+
 def _execute_risk(stage_name, story_id, story_source, project_config,
                   project_name, project_dir, stage_status):
     """Stage 5: Risk Analysis — identify and prioritize risks.
@@ -2766,6 +2909,9 @@ def _execute_risk(stage_name, story_id, story_source, project_config,
         "",
         "---",
         "",
+    ])
+    R_extended.extend(_site_risks(story_id))
+    R_extended.extend([
         "## 1. Purpose",
         "",
         f"This risk analysis identifies and prioritizes risks to the successful delivery and testing of the {story_title} feature, based ONLY on findings from the grill, analysis, discovery, and project adapter. No risks are invented. Risks are contextualized and prioritized where determinable.",
@@ -3176,17 +3322,23 @@ def _execute_architecture(stage_name, story_id, story_source, project_config,
         "",
         "---",
         "",
-        "## 1. Test Strategy",
+    ]
+    arch_lines.extend(_site_architecture(story_id))
+    arch_lines.extend([
+        "## 2. Test Strategy",
         "",
-        "- **Primary test level:** Based on the feature interface (UI, API, or both) as determined by the project adapter and story analysis. Unit/component tests for business logic (if backend code exists), integration tests for API endpoints (if API is in scope), and end-to-end tests via Playwright for UI flows (if web UI is in scope).",
+        f"- **Primary test level:** browser tests through Playwright, against the "
+        f"{len((_crawl_artifact(story_id).get('pages') or [])) or 'crawled'} page(s) listed in "
+        "section 1. No unit or API layer is used, because this run has no application "
+        "source and no API to call.",
         "- **Test pyramid preference:** Lowest appropriate layer first. Unit tests for business logic validation, integration tests for API endpoints, E2E tests for the full user journey through the UI.",
         "- **Scope:** The acceptance criteria from the story intake, plus the negative and edge cases identified in the grill and analysis.",
         "",
         "## 2. Test Pyramid",
         "",
         "- **Unit layer:** Business logic validation functions, data transformation logic, error condition checking. (Requires application source code.)",
-        "- **Integration layer:** API endpoints for the feature (if API-based interaction is confirmed). (Requires API endpoints and credentials.)",
-        "- **E2E layer:** Full user journey via Playwright — navigate to the feature entry point, perform the required interactions, and verify expected outcomes. (Requires application URL, credentials where applicable, and running environment.)",
+        "- **Integration layer:** not used in this run: there is no API to call and no application source to compile.",
+        "- **E2E layer:** the only layer this run uses. Playwright opens each page listed in section 1, waits for it to settle, and asserts what the page shows.",
         "",
         "## 3. Automation Strategy",
         "",
@@ -3203,7 +3355,7 @@ def _execute_architecture(stage_name, story_id, story_source, project_config,
         "",
         "## 5. Environment Strategy",
         "",
-    ]
+    ])
 
     if env_enabled:
         arch_lines.extend([
@@ -3226,13 +3378,13 @@ def _execute_architecture(stage_name, story_id, story_source, project_config,
     arch_lines.extend([
         "## 6. Mocking Strategy",
         "",
-        "- **External dependencies:** If the feature depends on external services (SSO, email verification, third-party identity providers, payment gateways), these should be mocked or stubbed in test environments.",
-        "- **API responses:** API tests may mock downstream service responses to isolate the feature endpoint behavior.",
+        "- **External dependencies:** none are mocked in this run. The tests talk to the live site, so anything the site depends on is part of what was tested.",
+        "- **API responses:** not applicable: no API is called by these tests.",
         "",
         "## 7. CI Strategy",
         "",
         f"- **CI provider:** {project_config.get('ci', {}).get('provider', 'None declared')}.",
-        "- **Run trigger:** On pull requests and merges to main, run the feature test suite.",
+        "- **Run trigger:** on demand, from the harness UI, against the site the run was given.",
         "- **Reporting:** Test results should be reported to the CI pipeline with pass/fail summary and evidence links.",
         "",
         "## 8. Reporting Strategy",
@@ -3244,8 +3396,10 @@ def _execute_architecture(stage_name, story_id, story_source, project_config,
         "## 9. Risks",
         "",
         "- **No environment available:** Architecture cannot be validated against a real environment until one is configured. (Grounded in: risk/output.md TR-1, project.yaml environments.)",
-        "- **No application under test:** Architecture assumptions about the application structure cannot be verified until application source code or a running application is available. (Grounded in: risk/output.md TR-2.)",
-        "- **Integration point unknown:** The architecture must accommodate both UI and API test paths until the feature integration point is confirmed. (Grounded in: risk/output.md BR-1.)",
+        "- **What the architecture rests on:** the pages the crawl reached and the controls "
+        "it counted (section 1). Anything the crawl did not reach is outside this "
+        "architecture, and the run does not claim coverage for it.",
+        "- **Integration point:** the browser is the only integration point this run exercises; no API path is planned until the site exposes one.",
         "",
         "## 10. Implementation Plan",
         "",
@@ -3253,10 +3407,10 @@ def _execute_architecture(stage_name, story_id, story_source, project_config,
         "2. Enable a test environment in the project adapter — blocked pending project configuration (TR-1).",
         "3. Add application source code or connect to external application — blocked pending project setup (TR-2).",
         "4. Provide test credentials if authentication is required — blocked pending test data setup (DR-1).",
-        "5. Create Playwright test project with page objects for the feature pages (entry point, form/pages, result/dashboard pages).",
+        "5. Create the Playwright project with one page object per page in section 1.",
         "6. Implement unit tests for business logic validation (if application code available).",
-        "7. Implement API tests for the feature endpoint (if API endpoints documented).",
-        "8. Implement E2E tests for the feature acceptance criteria via Playwright.",
+        "7. Add API tests only if the site exposes an API this run can call.",
+        "8. Implement one E2E test per acceptance criterion, against the pages in section 1.",
         "9. Add test data fixtures for precondition entities and invalid inputs.",
         "10. Configure CI pipeline to run feature tests on PR and merge.",
         "",
@@ -4391,6 +4545,35 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "}",
         "",
         "const { test: pw_test, expect } = require('@playwright/test');",
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "",
+        "// One record per test: the steps it took and what it asserted, so the report",
+        "// can show what the test actually did instead of that it \"passed\".",
+        "const RESULTS = [];",
+        "",
+        "function evidenceDir() {",
+        "  const dir = process.env.QA_EVIDENCE_DIR || 'screenshots';",
+        "  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}",
+        "  return dir;",
+        "}",
+        "",
+        "function saveResults() {",
+        "  const file = path.join(evidenceDir(), 'qa-results.json');",
+        "  const payload = { storyId: process.env.STORY_ID || '', capturedAt: new Date().toISOString(), tests: RESULTS };",
+        "  try { fs.writeFileSync(file, JSON.stringify(payload, null, 2)); }",
+        "  catch (e) { console.log('could not write qa-results.json:', e.message); }",
+        "}",
+        "",
+        "async function check(record, what, expected, fn) {",
+        "  let actual = '';",
+        "  let passed = false;",
+        "  try { actual = String(await fn()); passed = true; }",
+        "  catch (e) { actual = String(e.message || e).split('\\n')[0].slice(0, 200); passed = false; }",
+        "  record.assertions.push({ what, expected, actual, passed });",
+        "  if (!passed) throw new Error(what + ': expected ' + expected + ', got ' + actual);",
+        "  return actual;",
+        "}",
         "",
         "// Evidence on failure: a failing test must still leave a picture behind.",
         "pw_test.afterEach(async ({ page }, testInfo) => {",
@@ -4459,18 +4642,49 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
             if found:
                 target = found.group(0).rstrip(".,)")
             target_literal = json.dumps(target)
+            name_literal = json.dumps(safe_name)
+            sid_literal = json.dumps(sid)
             lines.extend([
-                f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
-                f"  const response = await page.goto({target_literal});",
-                f"  if (response) console.log('HTTP status:', response.status());",
-                f"  await expect(page.locator('body')).toBeVisible();",
-                f"  const title = await page.title();",
-                f"  expect(title.length, 'the page should have a title').toBeGreaterThan(0);",
-                f"  const settled = await settlePage(page);",
-                f"  expect(settled.text.length > 40 || settled.controls > 0,",
-                f"    'the page should show its own content, not a loading screen').toBe(true);",
-                f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
-                f"  console.log('Test {sid}: PASSED — the page loaded and has a title');",
+                f"pw_test({sid_literal} + ': ' + {name_literal}, async ({{ page }}) => {{",
+                f"  const record = {{ id: {sid_literal}, title: {name_literal}, status: 'failed',",
+                f"    steps: [], assertions: [], screenshot: '', durationMs: 0, error: '' }};",
+                f"  const started = Date.now();",
+                f"  try {{",
+                f"    record.steps.push({{ action: 'open', detail: {target_literal} }});",
+                f"    const response = await page.goto({target_literal});",
+                f"    record.steps.push({{ action: 'load', detail: 'HTTP ' + (response ? response.status() : 'no response') }});",
+                f"    await check(record, 'the page renders a body', 'the body is visible', async () => {{",
+                f"      const visible = await page.locator('body').isVisible();",
+                f"      if (!visible) throw new Error('the body is not visible');",
+                f"      return 'visible';",
+                f"    }});",
+                f"    await check(record, 'the page has a title', 'a title of at least one character', async () => {{",
+                f"      const title = await page.title();",
+                f"      if (!title.length) throw new Error('the title is empty');",
+                f"      return JSON.stringify(title);",
+                f"    }});",
+                f"    const settled = await settlePage(page);",
+                f"    record.steps.push({{ action: 'wait', detail: 'settled with ' + settled.text.length + ' characters of visible text and ' + settled.controls + ' controls' }});",
+                f"    await check(record, 'the page shows its own content, not a loading screen',",
+                f"      'more than 40 characters of text, or at least one control', async () => {{",
+                f"      if (!(settled.text.length > 40 || settled.controls > 0)) throw new Error('the page is still a loading screen');",
+                f"      return settled.text.length + ' characters, ' + settled.controls + ' controls';",
+                f"    }});",
+                f"    const shot = path.join(evidenceDir(), '{sid}-pass.png');",
+                f"    await page.screenshot({{ path: shot }});",
+                f"    record.screenshot = '{sid}-pass.png';",
+                f"    record.steps.push({{ action: 'screenshot', detail: shot }});",
+                f"    record.status = 'passed';",
+                f"    console.log('Test {sid}: PASSED, ' + record.assertions.length + ' assertion(s) held');",
+                f"  }} catch (error) {{",
+                f"    record.status = 'failed';",
+                f"    record.error = String(error.message || error).slice(0, 300);",
+                f"    throw error;",
+                f"  }} finally {{",
+                f"    record.durationMs = Date.now() - started;",
+                f"    RESULTS.push(record);",
+                f"    saveResults();",
+                f"  }}",
                 f"}});",
                 f"",
             ])
@@ -4478,6 +4692,7 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
     lines.extend([
         "",
         "pw_test.afterAll(async () => {",
+        "  saveResults();",
         "  if (NETWORK_CAPTURE_ENABLED && global.__networkCapture) {",
         "    const outputDir = process.env.OUTPUT_DIR || '.';",
         "    saveNetworkCapture(global.__networkCapture.requests, global.__networkCapture.responses, outputDir);",
@@ -5611,6 +5826,67 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
                     shown = s
                 exec_lines.append(f"  - {shown}")
 
+    # ── Per-test records: what each test did and what it asserted ─────────────
+    test_records: list[dict] = []
+    results_file = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots") / "qa-results.json"
+    try:
+        loaded = json.loads(results_file.read_text(encoding="utf-8"))
+        test_records = [t for t in (loaded.get("tests") or []) if isinstance(t, dict)]
+    except (OSError, json.JSONDecodeError):
+        test_records = []
+
+    if test_records:
+        story_state = _story_state_dir(story_id)
+        try:
+            story_state.mkdir(parents=True, exist_ok=True)
+            (story_state / "execution" / "results.json").parent.mkdir(
+                parents=True, exist_ok=True)
+            (story_state / "execution" / "results.json").write_text(
+                json.dumps({"storyId": story_id, "tests": test_records},
+                           indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            print(f"could not write execution/results.json: {exc}", file=sys.stderr)
+
+        passed_records = sum(1 for r in test_records if r.get("status") == "passed")
+        assertion_total = sum(len(r.get("assertions") or []) for r in test_records)
+        exec_lines.extend([
+            "",
+            "## 7. Per-test records",
+            "",
+            f"Each test wrote what it did and what it asserted: "
+            f"{len(test_records)} record(s), {assertion_total} assertion(s).",
+            "",
+            "| Test | Status | Steps | Assertions | Picture |",
+            "|------|--------|-------|------------|---------|",
+        ])
+        for record in test_records:
+            exec_lines.append(
+                f"| {record.get('id', '')} | {record.get('status', '')} "
+                f"| {len(record.get('steps') or [])} "
+                f"| {len(record.get('assertions') or [])} "
+                f"| {record.get('screenshot') or 'none'} |")
+        exec_lines.append("")
+        for record in test_records:
+            exec_lines.append(f"### {record.get('id', '')} — {record.get('title', '')}")
+            exec_lines.append("")
+            exec_lines.append(f"**Status:** {record.get('status', '')}")
+            if record.get("error"):
+                exec_lines.append(f"**Error:** {str(record['error'])[:300]}")
+            for step in (record.get("steps") or []):
+                if isinstance(step, dict):
+                    exec_lines.append(
+                        f"- step `{step.get('action', '')}`: {str(step.get('detail', ''))[:200]}")
+                else:
+                    exec_lines.append(f"- step: {str(step)[:200]}")
+            for assertion in (record.get("assertions") or []):
+                if isinstance(assertion, dict):
+                    exec_lines.append(
+                        f"- assertion: {assertion.get('what', '')} | expected "
+                        f"{assertion.get('expected', '')} | actual "
+                        f"{assertion.get('actual', '')} | "
+                        f"{'passed' if assertion.get('passed') else 'failed'}")
+            exec_lines.append("")
+
     exec_lines.extend([
         "",
         "---",
@@ -5681,6 +5957,8 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
     )
 
     artifacts = [art1, art2]
+    if test_records:
+        artifacts.append(f"shared-state/{story_id}/execution/results.json")
     if spec_artifact:
         artifacts.append(spec_artifact)
 
@@ -6359,115 +6637,159 @@ def _execute_failure_analysis(stage_name, story_id, story_source, project_config
 
 def _execute_review(stage_name, story_id, story_source, project_config,
                     project_name, project_dir, stage_status):
-    """Stage 12: Independent QA Review — review all prior stage outputs.
+    """Stage 12: Independent QA Review.
 
-    Inputs: all shared-state artifacts from the workflow + project.yaml
-    Outputs: review/review-report.md, review/coverage-gap.md,
-             review/assumption-audit.md, review/risks.md,
-             review/unknowns.md, review/assumptions.md
+    The reviewer did not write any of the work it reviews. It opens each prior
+    stage's artifact, checks it against the run's own story, crawl and test
+    records, and may reject a stage: a rejection names the defect and what would
+    fix it, and the orchestrator records it against that stage.
+
+    Inputs: every prior stage's artifact, the stage records, the test records
+    Outputs: review/review-report.md and its supporting files
     Side effects: none
     """
+    reviewed_stages = ["story-intake", "discovery", "analysis", "grill", "risk",
+                       "architecture", "specification", "test-design", "delegation",
+                       "execution", "failure-analysis"]
+
+    reviewer = None
+    reader = None
+    records: dict = {}
+    test_records: list[dict] = []
     try:
-        intake_text = load_stage_artifact(story_id, "story-intake.md")
-        discovery_text = load_stage_artifact(story_id, "discovery/output.md")
-        analysis_text = load_stage_artifact(story_id, "analysis/output.md")
-        grill_text = load_stage_artifact(story_id, "grill/output.md")
-        risk_text = load_stage_artifact(story_id, "risk/output.md")
-        arch_text = load_stage_artifact(story_id, "architecture/output.md")
-        spec_text = load_stage_artifact(story_id, "specification/output.md")
-        design_text = load_stage_artifact(story_id, "test-design/output.md")
-        deleg_text = load_stage_artifact(story_id, "delegation/output.md")
-        exec_text = load_stage_artifact(story_id, "execution/run-report.md")
-    except FileNotFoundError as e:
-        return "blocked", [f"Missing input: {e}"]
+        from agents.runtime import reviewer as _reviewer
+        from agents.runtime import context as _context
+        from agents.runtime import facts as _facts
+        from agents.runtime.record import load_records
+        reviewer, reader = _reviewer, _context
+        records = load_records(ROOT, story_id)
+        test_records = _facts.test_records(ROOT, story_id)
+    except Exception as exc:
+        print(f"review: agent layer unavailable ({exc}); reviewing what it can",
+              file=sys.stderr)
+
+    story_text = ""
+    try:
+        story_text = Path(story_source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+
+    verdicts: list[tuple[str, str, list[str]]] = []
+    for stage in reviewed_stages:
+        text = reader.read_artifact(ROOT, story_id, stage) if reader else ""
+        problems: list[str] = []
+        if not text.strip():
+            problems = ["the stage wrote no artifact"]
+        elif reviewer is not None:
+            problems = reviewer.rule_review(stage, text, ROOT, story_id, story_text)
+        record = records.get(stage) or {}
+        if record.get("status") in ("blocked", "failed"):
+            problems.append(f"the stage recorded itself as {record.get('status')}")
+        if not problems:
+            verdicts.append((stage, "accepted", []))
+        elif any("no artifact" in problem for problem in problems):
+            verdicts.append((stage, "rejected", problems))
+        else:
+            verdicts.append((stage, "accepted with findings", problems))
+
+    rejected = [item for item in verdicts if item[1] == "rejected"]
+    with_findings = [item for item in verdicts if item[1] == "accepted with findings"]
+    overall = ("rejected" if rejected else
+               "accepted with findings" if with_findings else "accepted")
+
+    passed = sum(1 for t in test_records if str(t.get("status")) == "passed")
+    failed = sum(1 for t in test_records if str(t.get("status")) == "failed")
+    assertions = sum(len(t.get("assertions") or []) for t in test_records)
+
+    crawl = _crawl_artifact(story_id)
+    pages = [p for p in (crawl.get("pages") or []) if isinstance(p, dict)]
+    site_line = ""
+    if pages:
+        site_line = (f"The run tested {pages[0].get('url')}; the crawl reached "
+                     f"{len(pages)} page(s): "
+                     + ", ".join(str(page.get("url")) for page in pages[:6]) + ".")
 
     review_lines = [
         f"# Independent QA Review — {story_id}",
         "",
         f"**Project:** {project_name}",
-        "**Source inputs:** All shared-state artifacts from the workflow + project.yaml",
         f"**Review timestamp:** {now_iso()}",
+        f"**Overall verdict:** {overall}",
+        "",
+        site_line,
         "",
         "---",
         "",
-        "## 1. Discovery Review",
+        "## 1. What was reviewed",
         "",
-        "**Finding:** The discovery report is adequate for the available information. It correctly identifies that no environments are enabled, no application under test exists, no test suite exists, and API details are unknown. Unknowns are explicitly marked. No invented information is present.",
-        "**Rating:** Satisfactory",
+        f"{len(verdicts)} stage(s) reviewed against the story, the crawl and the test "
+        f"records this run produced. {len(rejected)} rejected, "
+        f"{len(with_findings)} accepted with findings.",
         "",
-        "## 2. Analysis and Grill Review",
+        "| Stage | Verdict | Findings |",
+        "|-------|---------|----------|",
+    ]
+    for stage, verdict, problems in verdicts:
+        review_lines.append(f"| {stage} | {verdict} | {len(problems)} |")
+    review_lines.append("")
+
+    review_lines += ["## 2. What was found, stage by stage", ""]
+    for stage, verdict, problems in verdicts:
+        review_lines += [f"### {stage} — {verdict}", ""]
+        if not problems:
+            review_lines.append("The artifact was opened and checked against the run's "
+                                "own facts; nothing in it contradicted them.")
+        for problem in problems:
+            review_lines.append(f"- **Finding:** {problem}")
+        record = records.get(stage) or {}
+        if record.get("rejected"):
+            for item in record["rejected"]:
+                review_lines.append(f"- **Already rejected by the orchestrator:** "
+                                    f"{item.get('what')} ({item.get('why')})")
+        review_lines.append("")
+
+    review_lines += [
+        "## 3. The tests",
         "",
-        "**Finding:** The analysis correctly identifies functional scenarios from the acceptance criteria, negative scenarios, edge cases, integration risks, data risks, and regression risks. Missing information is flagged. The grill appropriately stresses the requirement, identifies ambiguities, missing requirements, negative scenarios, edge cases, integration risks, regression risks, and generates clarification questions. The confirmed/unconfirmed separation is clear.",
-        "**Rating:** Satisfactory",
+        f"{len(test_records)} test record(s): {passed} passed, {failed} failed, "
+        f"{assertions} assertion(s) executed.",
         "",
-        "## 3. Specification Review",
+    ]
+    for test in test_records:
+        review_lines.append(
+            f"- {test.get('id')}: {test.get('status')}, "
+            f"{len(test.get('steps') or [])} step(s), "
+            f"{len(test.get('assertions') or [])} assertion(s), "
+            f"picture: {test.get('screenshot') or 'none'}")
+    review_lines.append("")
+
+    review_lines += [
+        "## 4. Rejections",
         "",
-        "**Finding:** The specification correctly ties coverage to acceptance criteria and identifies blocked items. The confirmed/assumption/unknown separation is explicit. Required test data and environment dependencies are stated. The specification does not silently assume answers to open questions.",
-        "**Rating:** Satisfactory",
+    ]
+    if rejected:
+        for stage, _, problems in rejected:
+            review_lines.append(f"- **Rejected: the {stage} stage.** "
+                                + "; ".join(problems)
+                                + ". Fix the artifact and run the stage again.")
+    else:
+        review_lines.append("No stage was rejected. The findings above are recorded "
+                            "and carried into the report as they stand.")
+    review_lines += [
         "",
-        "## 4. Test-Design Review",
+        "## 5. What this review could not verify",
         "",
-        f"**Finding:** The test design produces {design_text.count('| TC-') + design_text.count('| SC-')} scenarios with per-scenario detail (name, description, linked specification item, test level, automation candidate, manual validation required, required test data, required environment dependencies, notes). Every scenario traces to a specification item. Lower test levels are preferred where valid. Automation candidacy is marked. Scenarios blocked on missing data or environment are identified. No invented selectors, endpoints, schemas, credentials, or data values appear.",
-        "**Rating:** Satisfactory",
-        "",
-        "## 5. Implementation/Execution Review",
-        "",
-        "**Finding:** The execution stage correctly reports that no tests were executed and why. The run report and evidence index are honest about the blocked state. No results were invented.",
-        "**Rating:** Satisfactory",
-        "",
-        "## 6. Missing Coverage",
-        "",
-        "| Area | Gap |",
-        "|------|-----|",
-        "| Login mechanism (UI vs API) | Not clarified — affects test level selection |",
-        "| Error message text | Not defined — blocks AC2/AC3/AC4 expected outcome confirmation |",
-        "| Dashboard definition | Not defined — blocks AC1 pass/fail criteria |",
-        "| Registration flow | Not specified — blocks test data setup |",
-        "| Session behavior | Not specified — blocks session-related test coverage |",
-        "| Password rules | Not specified — blocks password policy testing |",
-        "| Unregistered email behavior | Not specified — blocks user enumeration testing |",
-        "| Rate limiting / brute-force protection | Not specified — blocks abuse prevention testing |",
-        "| Accessibility requirements | Not specified — blocks accessibility test coverage |",
-        "| Security requirements (HTTPS, CSRF, password hashing) | Not specified — blocks security test coverage |",
-        "",
-        "## 7. Unsupported Assumptions",
-        "",
-        "The following assumptions in the shared state are not supported by the project adapter or story file and should be flagged:",
-        "",
-        "- **Login is UI-based:** The grill and analysis assume a web form login. This is an assumption, not a confirmed fact. The project adapter declares both web and API application types.",
-        "- **Dashboard is a page/view:** The grill assumes the Dashboard is a specific destination. This is implied by AC1 but not defined.",
-        "- **The project adapter is accurate:** All stages rely on the project adapter. If it is outdated, findings may be inaccurate.",
-        "",
-        "## 8. Weak or Duplicate Scenarios",
-        "",
-        "No weak or duplicate scenarios identified. The scenarios cover distinct behaviors and conditions.",
-        "",
-        "## 9. Incorrect Test Levels",
-        "",
-        "No incorrect test levels identified. E2E is appropriately assigned to UI-based scenarios. Unit/integration levels are proposed where application code or API endpoints would be available.",
-        "",
-        "## 10. Residual Risks",
-        "",
-        "The risk analysis (risk/output.md) identified risks, of which some are hard blockers for testing. These risks remain unresolved and are carried forward to the final report.",
-        "",
-        "## 11. Overall Review Result",
-        "",
-        "**Overall judgment:** The QA workflow has progressed as far as it can given the current project configuration. The methodology stages (intake, discovery, analysis, grill, risk, architecture, specification, test design, delegation, execution, failure analysis) have all produced honest, grounded outputs. No invented information was detected. The workflow is blocked at execution because the project is not configured for testing (no environment, no application, no credentials, no specialist agents).",
-        "",
-        "**Recommended actions:**",
-        "1. Enable a test environment in the project adapter.",
-        "2. Add application source code or connect to an external application.",
-        "3. Provide test credentials.",
-        "4. Clarify the login mechanism (UI vs API).",
-        "5. Define error message text for AC2, AC3, AC4.",
-        "6. Define the Dashboard (URL, contents, state).",
-        "7. Implement specialist agents (Playwright/web, API) for test execution.",
-        "8. Implement Playwright test cases for AC1-AC4.",
-        "9. Regenerate story-intake.md from the current story file to ensure it reflects all acceptance criteria.",
+        "- It did not open the product itself; it reviewed the artifacts the run wrote.",
+        "- It cannot judge whether the assertions cover the requirement fully; it can "
+        "only check that each test asserts something and that the assertion held.",
+        "- It read the story and the crawl this run produced, not the user's intent "
+        "beyond them.",
         "",
         "---",
         "",
-        f"*Independent QA review performed by qa-run runtime. Review is based on all available shared-state artifacts and the project adapter. No company-specific information was used. Findings are tied to specific artifacts and requirements.*",
+        "*Independent QA review performed by the review stage agent. Every finding "
+        "cites the artifact it came from; nothing here was written by the stages it "
+        "reviews.*",
     ]
 
     content = "\n".join(review_lines)
@@ -6507,6 +6829,16 @@ def _execute_evidence(stage_name, story_id, story_source, project_config,
     except FileNotFoundError as e:
         return "blocked", [f"Missing input: {e}"]
 
+    evidence_dir = _story_state_dir(story_id) / "evidence"
+    pictures = sorted(evidence_dir.glob("*.png")) if evidence_dir.is_dir() else []
+    test_records: list[dict] = []
+    try:
+        test_records = json.loads((_story_state_dir(story_id) / "execution" / "results.json")
+                                  .read_text(encoding="utf-8")).get("tests") or []
+    except (OSError, json.JSONDecodeError):
+        test_records = []
+    by_id = {str(r.get("id")): r for r in test_records if isinstance(r, dict)}
+
     evidence_lines = [
         f"# Evidence Collection — {story_id}",
         "",
@@ -6515,6 +6847,26 @@ def _execute_evidence(stage_name, story_id, story_source, project_config,
         f"**Evidence collection timestamp:** {now_iso()}",
         "",
         "---",
+        "",
+        "## 0. Pictures this run left behind",
+        "",
+        f"{len(pictures)} picture(s) in `shared-state/{story_id}/evidence/`. Each one is "
+        "named for the test that took it.",
+        "",
+        "| Picture | Test | What the test asserted | Size |",
+        "|---------|------|------------------------|------|",
+    ]
+    for picture in pictures:
+        tid = picture.name.split("-")[0] + "-" + picture.name.split("-")[1] \
+            if picture.name.count("-") >= 1 else picture.name
+        record = by_id.get(tid) or {}
+        assertions = record.get("assertions") or []
+        what = str(assertions[-1].get("what", "")) if assertions else "no record"
+        size = f"{picture.stat().st_size // 1024} KB"
+        evidence_lines.append(f"| {picture.name} | {tid} | {what[:70]} | {size} |")
+    if not pictures:
+        evidence_lines.append("| none | | no picture was written by this run | |")
+    evidence_lines += [
         "",
         "## 1. Consolidated Evidence Package",
         "",
@@ -6573,11 +6925,21 @@ def _execute_evidence(stage_name, story_id, story_source, project_config,
 
 def _execute_final_report(stage_name, story_id, story_source, project_config,
                           project_name, project_dir, stage_status):
-    """Stage 14: Final QA Report — built from this run's own artifacts.
+    """Stage 14: Final QA Report, assembled by the report writer agent.
 
-    Every line here comes from a file this run wrote. When a source is missing the
-    report says so instead of printing a template sentence about a different story.
+    The report is built from the run's own stage records and per-test records, so
+    it can show every stage's output, decisions and rejections, and every test's
+    steps, assertions and picture. The older artifact-reading builder below stays
+    as a fallback for a run that has no stage records.
     """
+    if ORCHESTRATOR_AVAILABLE:
+        try:
+            content = report_builder.build(ROOT, story_id, project_name, story_source)
+            artifact = write_stage_artifact(story_id, "final-report.md", content)
+            return "completed", [artifact]
+        except Exception as exc:
+            print(f"Report builder failed, falling back: {exc}", file=sys.stderr)
+
     missing_artifacts: list[str] = []
 
     def _safe_load(path):
@@ -6828,6 +7190,17 @@ def main() -> None:
     stage_order = load_workflow_stages()
     story_id = info["story_id"]
 
+    # Every stage runs through its own agent, and the orchestrator reviews the
+    # output before it can stand in the report.
+    orchestrator = None
+    if ORCHESTRATOR_AVAILABLE:
+        try:
+            orchestrator = Orchestrator(ROOT, story_id, info["story_path"],
+                                        project_name=info["project_name"])
+        except Exception as exc:
+            print(f"Orchestrator unavailable, running stages directly: {exc}",
+                  file=sys.stderr)
+
     # Detect existing run or initialize
     existing = load_stage_status(story_id)
     if existing is None:
@@ -6837,12 +7210,19 @@ def main() -> None:
         status["story"] = info["story_path"]
         save_stage_status(story_id, status)
 
-        # Execute story-intake immediately
-        intake_status, intake_arts = execute_stage(
-            "story-intake", story_id, info["story_path"],
-            project_config, info["project_name"],
-            info["project_dir"], status,
-        )
+        # Execute story-intake immediately, through its own agent like every other stage
+        def _run_intake(stage_name, notes):
+            return execute_stage(
+                stage_name, story_id, info["story_path"],
+                project_config, info["project_name"],
+                info["project_dir"], status["stages"]["story-intake"],
+            )
+
+        if orchestrator is not None:
+            intake_status, intake_arts = orchestrator.run_stage(
+                "story-intake", status["stages"]["story-intake"], runner=_run_intake)
+        else:
+            intake_status, intake_arts = _run_intake("story-intake", [])
         status["stages"]["story-intake"]["status"] = intake_status
         status["stages"]["story-intake"]["completed_at"] = now_iso()
         status["stages"]["story-intake"]["artifacts"] = intake_arts
@@ -6948,12 +7328,19 @@ def main() -> None:
         stage_status["started_at"] = now_iso()
         save_stage_status(story_id, status)
 
-        # Execute the stage
-        exec_status, artifacts = execute_stage(
-            next_stage, story_id, info["story_path"],
-            project_config, info["project_name"],
-            info["project_dir"], stage_status,
-        )
+        # Execute the stage: its own agent runs the tools, the orchestrator reviews.
+        def _run_stage(stage_name, notes):
+            return execute_stage(
+                stage_name, story_id, info["story_path"],
+                project_config, info["project_name"],
+                info["project_dir"], stage_status,
+            )
+
+        if orchestrator is not None:
+            exec_status, artifacts = orchestrator.run_stage(
+                next_stage, stage_status, runner=_run_stage)
+        else:
+            exec_status, artifacts = _run_stage(next_stage, [])
 
         # If in AI mode, also run the corresponding AI-enhanced stage
         if args.mode == "ai" and AI_BRAIN_AVAILABLE:
