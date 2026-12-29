@@ -4601,7 +4601,9 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "// Wait for the page to actually be the page: network idle, then the visible",
         "// text stops changing, then two frames without a layout shift.",
         "async function settlePage(page) {",
-        "  await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});",
+        "  // A polling SPA never goes network-idle, so this is a short grace, not the",
+        "  // settle test: the text-stability loop below is what decides the page is ready.",
+        "  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});",
         "  let previous = null;",
         "  let stable = 0;",
         "  for (let attempt = 0; attempt < 30; attempt += 1) {",
@@ -5631,7 +5633,28 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
     exec_status = "blocked"
     exec_status_reason = ""
 
-    if target and scenarios and SPECIALISTS_AVAILABLE:
+    # A run whose tests already ran (in shards, or through a leased browser) can be
+    # ingested instead of executed again: the records are the result either way.
+    reuse_results = os.environ.get("QA_REUSE_RESULTS") == "1"
+    existing_results = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots") / "qa-results.json"
+    if reuse_results and existing_results.is_file():
+        try:
+            recorded = json.loads(existing_results.read_text(encoding="utf-8")).get("tests") or []
+        except (OSError, json.JSONDecodeError):
+            recorded = []
+        if recorded:
+            exec_results = [{
+                "status": str(r.get("status") or "failed"),
+                "scenario_id": str(r.get("id") or ""),
+                "scenario_name": str(r.get("title") or ""),
+                "exit_code": 0 if str(r.get("status")) == "passed" else 1,
+                "duration": round(float(r.get("durationMs") or 0) / 1000.0, 2),
+                "stdout": "",
+                "stderr": str(r.get("error") or ""),
+            } for r in recorded]
+            print(f"Reused {len(exec_results)} recorded test result(s); Playwright was not run again.")
+
+    if target and scenarios and SPECIALISTS_AVAILABLE and not exec_results:
         # Skip real execution if spec generation was blocked
         if spec_result["blocker"]:
             exec_status = "blocked"
