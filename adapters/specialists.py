@@ -434,11 +434,15 @@ class PlaywrightAgent:
         try:
             # Run only this story's spec, not the full suite
             config_file = self._find_playwright_config() or "playwright.config.js"
-            cmd = f"npx playwright test {story_spec.name} --config={config_file} --timeout=60000 --reporter=line"
+            per_test_ms = 45000
+            budget = max(120, int(per_test_ms / 1000) * max(1, len(scenarios)) + 60)
+            budget = min(budget, 1800)
+            cmd = (f"npx playwright test {story_spec.name} --config={config_file} "
+                   f"--timeout={per_test_ms} --reporter=line")
             print(f"[{self.name}] Running story spec: {cmd}")
             start = time.time()
             proc = subprocess.run(cmd, shell=True, cwd=str(self.target_path),
-                                  capture_output=True, text=True, timeout=90)
+                                  capture_output=True, text=True, timeout=budget)
             duration = time.time() - start
             raw = {
                 "status": "completed" if proc.returncode == 0 else "failed",
@@ -451,14 +455,25 @@ class PlaywrightAgent:
                 "errors": [],
                 "classification": "SAFE",
             }
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            # Keep whatever the runner managed to print: a timed-out run that
+            # throws away its output leaves the report with nothing to read.
+            partial_out = expired.stdout or ""
+            partial_err = expired.stderr or ""
+            if isinstance(partial_out, bytes):
+                partial_out = partial_out.decode("utf-8", "replace")
+            if isinstance(partial_err, bytes):
+                partial_err = partial_err.decode("utf-8", "replace")
             raw = {
                 "status": "timeout",
                 "command": cmd,
                 "exit_code": -1,
-                "duration": 90,
-                "stdout": "",
-                "stderr": "Story spec timed out after 90 seconds.",
+                "duration": round(time.time() - start, 2),
+                "stdout": partial_out[:50000],
+                "stderr": ((partial_err + "\n") if partial_err else "")
+                          + f"The whole spec was still running after {budget} seconds "
+                            f"({len(scenarios)} test(s) at {per_test_ms // 1000}s each), so it "
+                            "was stopped. The output above is everything it had printed.",
                 "artifacts": [],
                 "errors": ["timeout"],
                 "classification": "UNKNOWN",
