@@ -186,10 +186,11 @@ function renderTlsBanner(tls) {
   if (!banner) return;
   if (tls && tls.ok === false) {
     banner.hidden = false;
+    const fix = String(tls.fix || '').replace(/^This Python has no CA certificates\.\s*/, '');
     banner.innerHTML = `<strong>This Python has no CA certificates.</strong>
-      Every https request will fail with CERTIFICATE_VERIFY_FAILED — site intake, the model
-      calls and the execution stage — so a run finishes with nothing usable.
-      <span class="tls-fix">${esc(tls.fix || '')}</span>`;
+      Every https request fails with CERTIFICATE_VERIFY_FAILED, so site intake, the model
+      calls and the execution stage all fail and a run finishes with nothing usable.
+      <span class="tls-fix">${esc(fix)}</span>`;
   } else {
     banner.hidden = true;
   }
