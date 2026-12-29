@@ -37,3 +37,5 @@ ui/integrations.json*
 ui/projects.json*
 ui/.credential-key
 ui/workspace/.auth/
+.venv/
+ui/workspace/.auth/
