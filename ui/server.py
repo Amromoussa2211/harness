@@ -1886,7 +1886,10 @@ class Run:
         self.set_status("running")
         self.log(f"Story {self.state['story_id']} · mode {self.state['mode']}")
         stages = workflow_stages()
-        for _ in range(len(stages) + 4):
+        # Each pass runs one deterministic stage and, in AI mode, the AI stage that
+        # follows it: the loop must be long enough for both or the AI test design is
+        # silently never reached.
+        for _ in range(len(stages) * 2 + 6):
             if self.cancelled:
                 self.log("Stopped by the user.")
                 self.set_status("stopped")
