@@ -1187,6 +1187,11 @@ def same_site(a: str, b: str) -> bool:
     return pa.netloc == pb.netloc
 
 
+# A signed-in crawl goes deeper than the public one: the portal's own sections are
+# only reachable with a session, and they are what the run is for.
+SIGNED_IN_MAX_PAGES = 20
+
+
 def render_crawl(url: str, device: str = "desktop", max_pages: int = 6) -> dict | None:
     """Crawl through a real browser, so a JavaScript app is not read as empty."""
     node = shutil.which("node")
@@ -1898,6 +1903,41 @@ class Run:
                 self.log(f"Run failed: {exc}")
                 self.set_status("failed", str(exc))
 
+    def crawl_signed_in(self) -> None:
+        """Walk the application as the signed-in user, and derive the stories from it.
+
+        A public crawl sees the marketing pages. Everything worth testing is behind
+        the sign-in, so after a successful login the run crawls again with the saved
+        session and merges what it found into the same crawl.
+        """
+        if self.state.get("kind") != "url":
+            return
+        start = (self.state.get("input") or {}).get("url") or ""
+        if not start:
+            return
+        preset = DEVICES.get(self.state["input"].get("device") or "desktop", DEVICES["desktop"])
+        self.log("Exploring as the signed-in user")
+        try:
+            signed_in = crawl_site(start, preset["user_agent"],
+                                   device=self.state["input"].get("device") or "desktop",
+                                   max_pages=SIGNED_IN_MAX_PAGES)
+        except Exception as exc:  # a failed second crawl must not lose the first
+            self.log(f"Signed-in crawl failed: {exc}")
+            return
+        if not signed_in or not signed_in.get("pages"):
+            self.log("Signed-in crawl found no pages; keeping the public crawl")
+            return
+        before = self.state.get("crawl") or {}
+        merged = merge_crawls(before, signed_in) if before else signed_in
+        merged["signed_in"] = True
+        self.state["crawl"] = merged
+        self.state["stories"], self.state["coverage"] = expand_stories(
+            derive_stories(merged), merged)
+        self.log(f"Signed-in crawl reached {len(signed_in.get('pages') or [])} page(s); "
+                 f"{len(merged.get('pages') or [])} in total, "
+                 f"{len(self.state['stories'])} stories derived")
+        self.save()
+
     def resume_without_credentials(self) -> None:
         """Carry on without signing in, and say what that leaves untested."""
         wall = self.state.get("auth_wall") or {}
@@ -1965,7 +2005,6 @@ class Run:
         if self.state["status"] in ("awaiting_confirmation", "awaiting_credentials"):
             self.state["error"] = ""
         self.state["credential_request"] = None
-        self.write_inputs()
         project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
         if project and project.get("secret"):
             self.log("Signing in with the project's saved credentials")
@@ -1974,6 +2013,9 @@ class Run:
             self.log("Sign-in: " + ("worked - " if login.get("ok") else "failed - ")
                      + str(login.get("reason", "")))
             self.save()
+            if login.get("ok"):
+                self.crawl_signed_in()
+        self.write_inputs()
         self.set_status("running")
         self.log(f"Story {self.state['story_id']} · mode {self.state['mode']}")
         stages = workflow_stages()

@@ -4577,6 +4577,15 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "",
         "// Evidence on failure: a failing test must still leave a picture behind.",
         "pw_test.afterEach(async ({ page }, testInfo) => {",
+        "  // A test that ran out of time still leaves a record: the report must show it.",
+        "  const openRecord = global.__currentRecord;",
+        "  if (openRecord && !RESULTS.includes(openRecord)) {",
+        "    openRecord.status = 'failed';",
+        "    openRecord.error = openRecord.error || ('the test did not finish: ' + (testInfo.error ? String(testInfo.error.message).slice(0, 200) : 'timeout'));",
+        "    RESULTS.push(openRecord);",
+        "    saveResults();",
+        "  }",
+        "  global.__currentRecord = null;",
         "  if (testInfo.status === 'passed' || testInfo.status === 'skipped') return;",
         "  const fs = require('fs');",
         "  const dir = process.env.QA_EVIDENCE_DIR || 'screenshots';",
@@ -4609,11 +4618,105 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "  return { text: visible, controls };",
         "}",
         "",
-        "pw_test.beforeEach(async ({ context }) => {",
+        "// Read-only by default: a test may load and read pages, never change them.",
+        "// Every request that is not GET/HEAD/OPTIONS is aborted, so a stray click cannot",
+        "// create, edit or delete anything in the environment under test.",
+        "const READ_ONLY = process.env.QA_READ_ONLY !== '0';",
+        "",
+        "pw_test.beforeEach(async ({ context }, testInfo) => {",
         "  if (NETWORK_CAPTURE_ENABLED) global.__networkCapture = setupNetworkCapture(context);",
+        "  const isLoginTest = String(testInfo.title).startsWith('LOGIN-01');",
+        "  if (!READ_ONLY || isLoginTest) return;",
+        "  await context.route('**/*', (route) => {",
+        "    const method = route.request().method().toUpperCase();",
+        "    if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return route.continue();",
+        "    console.log('read-only run: blocked', method, route.request().url());",
+        "    return route.abort();",
+        "  });",
         "});",
         "",
     ])
+
+    login_user = (os.environ.get("QA_LOGIN_USERNAME") or "").strip()
+    login_pass = os.environ.get("QA_LOGIN_PASSWORD") or ""
+    login_page = (os.environ.get("QA_LOGIN_URL") or "").strip()
+    if login_user and base_url:
+        target_login = login_page or base_url
+        lines.extend([
+            "",
+            "// The sign-in itself, with the account this run uses: a real credential is",
+            "// typed and the flow has to complete. This is the only test allowed to POST.",
+            "pw_test('LOGIN-01: sign in with the account the run uses', async ({ page }) => {",
+            "  const record = { id: 'LOGIN-01', title: 'sign in with the account the run uses',",
+            "    status: 'failed', steps: [], assertions: [], screenshot: '', durationMs: 0, error: '' };",
+            "  const started = Date.now();",
+            "  global.__currentRecord = record;",
+            "  // A hosted login redirects twice: give this test room of its own.",
+            "  pw_test.setTimeout(180000);",
+            "  try {",
+            f"    const loginUrl = {json.dumps(target_login)};",
+            "    record.steps.push({ action: 'open', detail: loginUrl });",
+            "    await page.goto(loginUrl, { waitUntil: 'domcontentloaded' });",
+            "    const appHost = new URL(BASE_URL).host;",
+            "    // A hosted login (Auth0 and friends) redirects before any field exists.",
+            "    let appeared = false;",
+            "    for (let attempt = 0; attempt < 30; attempt += 1) {",
+            "      const fields = page.locator('input[type=\"password\"]:visible, input[type=\"email\"]:visible, input[type=\"tel\"]:visible, input[name*=\"user\" i]:visible, input[name*=\"email\" i]:visible, input[type=\"text\"]:visible');",
+            "      if (await fields.count() > 0) { appeared = true; break; }",
+            "      await page.waitForTimeout(1000);",
+            "    }",
+            "    await check(record, 'the sign-in form appears', 'a field to type the account into', async () => {",
+            "      if (!appeared) throw new Error('no sign-in form appeared on ' + page.url());",
+            "      return 'the form is on ' + new URL(page.url()).host;",
+            "    });",
+            "    record.steps.push({ action: 'form', detail: 'the sign-in form is on ' + new URL(page.url()).host });",
+            f"    const account = {json.dumps(login_user)};",
+            f"    const secret = {json.dumps(login_pass)};",
+            "    const identifier = page.locator('input[type=\"email\"]:visible, input[type=\"tel\"]:visible, input[name*=\"username\" i]:visible, input[name*=\"user\" i]:visible, input[name*=\"email\" i]:visible, input[type=\"text\"]:visible').first();",
+            "    await identifier.fill(account);",
+            "    record.steps.push({ action: 'type', detail: 'the account name (' + account.slice(0, 3) + '...)' });",
+            "    const passwordField = page.locator('input[type=\"password\"]:visible').first();",
+            "    if (await passwordField.count() > 0) {",
+            "      await passwordField.fill(secret);",
+            "      record.steps.push({ action: 'type', detail: 'the password (not recorded)' });",
+            "      await passwordField.press('Enter');",
+            "    } else {",
+            "      const submit = page.locator('button[type=\"submit\"]:visible').first();",
+            "      if (await submit.count() > 0) await submit.click(); else await page.keyboard.press('Enter');",
+            "    }",
+            "    record.steps.push({ action: 'submit', detail: 'sent the sign-in form' });",
+            "    await page.waitForURL((target) => {",
+            "      try { return new URL(target).host === appHost; } catch (e) { return false; }",
+            "    }, { timeout: 45000 }).catch(() => {});",
+            "    const settled = await settlePage(page);",
+            "    record.steps.push({ action: 'wait', detail: 'back on ' + new URL(page.url()).host + ' with ' + settled.text.length + ' characters of text' });",
+            "    await check(record, 'the sign-in completed and left the login page',",
+            "      'the browser is back on the application, not the identity provider',",
+            "      async () => { const host = new URL(page.url()).host; if (host !== appHost) throw new Error('still on ' + host); return host; });",
+            "    await check(record, 'the signed-in application rendered', 'no sign-in field is still on screen and the page shows content',",
+            "      async () => {",
+            "        const stillThere = await page.locator('input[type=\"password\"]:visible').count();",
+            "        if (stillThere > 0) throw new Error('the sign-in form is still on screen');",
+            "        if (!(settled.text.length > 40 || settled.controls > 0)) throw new Error('the page after sign-in is empty');",
+            "        return settled.text.length + ' characters, ' + settled.controls + ' controls';",
+            "      });",
+            "    const shot = path.join(evidenceDir(), 'LOGIN-01-pass.png');",
+            "    await page.screenshot({ path: shot });",
+            "    record.screenshot = 'LOGIN-01-pass.png';",
+            "    record.steps.push({ action: 'screenshot', detail: shot });",
+            "    record.status = 'passed';",
+            "  } catch (error) {",
+            "    record.status = 'failed';",
+            "    record.error = String(error.message || error).slice(0, 300);",
+            "    throw error;",
+            "  } finally {",
+            "    record.durationMs = Date.now() - started;",
+            "    RESULTS.push(record);",
+            "    saveResults();",
+            "  }",
+            "});",
+            "",
+        ])
 
     for block in test_blocks:
         safe_name = block["name"]
@@ -4715,6 +4818,137 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "blocker": blocker,
         "scenario_count": scenario_count,
     }
+
+
+K6_CANDIDATES = ("/workspace/bin/k6", "/usr/local/bin/k6", "k6")
+
+
+def _k6_path() -> str | None:
+    """Where k6 is, if it is installed at all."""
+    for candidate in K6_CANDIDATES:
+        found = shutil.which(candidate) if "/" not in candidate else (
+            candidate if Path(candidate).is_file() else None)
+        if found:
+            return found
+    return None
+
+
+def _browser_perf(story_id: str, pages: list[dict], iterations: int = 3) -> list[dict]:
+    """Measure what a browser sees on each page: TTFB, LCP, full load, requests."""
+    workspace = ROOT / "ui" / "workspace"
+    script = workspace / "perf.js"
+    if not script.is_file():
+        return []
+    env = dict(os.environ)
+    env.setdefault("PW_CHANNEL", "chrome")
+    measured: list[dict] = []
+    for page in pages[:6]:
+        url = str(page.get("url") or "")
+        if not url.startswith("http"):
+            continue
+        try:
+            proc = subprocess.run(["node", str(script), url, str(iterations)],
+                                  cwd=str(workspace), env=env, capture_output=True,
+                                  text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError) as exc:
+            measured.append({"url": url, "error": f"measurement failed: {exc}"})
+            continue
+        line = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout else ""
+        try:
+            data = json.loads(line)
+            result = (data.get("pages") or [{}])[0]
+        except (ValueError, IndexError):
+            result = {"url": url, "error": (proc.stderr or "no output")[-200:]}
+        result["url"] = result.get("url") or url
+        measured.append(result)
+    return measured
+
+
+K6_SCRIPT = """import http from 'k6/http';
+import { check } from 'k6';
+
+// One page, a few virtual users, for about a minute. Read-only: GET only.
+export const options = {
+  scenarios: {
+    page: {
+      executor: 'constant-vus',
+      vus: parseInt(__ENV.VUS || '3', 10),
+      duration: __ENV.DURATION || '45s',
+    },
+  },
+  thresholds: { http_req_failed: ['rate<0.05'] },
+};
+
+export default function () {
+  const res = http.get(__ENV.PAGE_URL, { tags: { page: __ENV.PAGE_URL } });
+  check(res, { answered: (r) => r.status > 0 && r.status < 400 });
+}
+"""
+
+
+def _k6_page(story_id: str, url: str, vus: int = 3, duration: str = "45s") -> dict:
+    """Run k6 against one page and return the numbers it measured."""
+    k6 = _k6_path()
+    if not k6:
+        return {"url": url, "error": "k6 is not installed"}
+    perf_dir = _story_state_dir(story_id) / "performance"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    script = perf_dir / "k6-page.js"
+    script.write_text(K6_SCRIPT, encoding="utf-8")
+    slug = re.sub(r"[^a-z0-9]+", "-", url.split("//")[-1].lower()).strip("-")[:60]
+    summary_path = perf_dir / f"k6-{slug}.json"
+    env = dict(os.environ)
+    env.update({"PAGE_URL": url, "VUS": str(vus), "DURATION": duration})
+    try:
+        proc = subprocess.run([k6, "run", "--quiet", "--summary-export", str(summary_path),
+                               str(script)], env=env, capture_output=True, text=True,
+                              timeout=240)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"url": url, "error": f"k6 did not run: {exc}"}
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"url": url, "error": (proc.stderr or "k6 wrote no summary")[-300:]}
+    metrics = summary.get("metrics") or {}
+    duration_values = (metrics.get("http_req_duration") or {}).get("values") or {}
+    requests = (metrics.get("http_reqs") or {}).get("values") or {}
+    failed = (metrics.get("http_req_failed") or {}).get("values") or {}
+    waiting = (metrics.get("http_req_waiting") or {}).get("values") or {}
+    return {
+        "url": url,
+        "vus": vus,
+        "duration": duration,
+        "requests": int(requests.get("count") or 0),
+        "rate_per_s": round(float(requests.get("rate") or 0), 2),
+        "p95_ms": round(float(duration_values.get("p(95)") or 0), 1),
+        "median_ms": round(float(duration_values.get("med") or 0), 1),
+        "ttfb_p95_ms": round(float(waiting.get("p(95)") or 0), 1),
+        "failed_rate": round(float(failed.get("rate") or 0), 4),
+        "exit_code": proc.returncode,
+    }
+
+
+def _run_performance(story_id: str, pages: list[dict]) -> dict:
+    """Measure every page in a browser, and load the public ones with k6."""
+    public = [p for p in pages if str(p.get("url", "")).startswith("http")]
+    browser = _browser_perf(story_id, public)
+    # k6 carries no session, so it measures the pages that answer without one.
+    load_targets = public[:3]
+    k6_results = [_k6_page(story_id, str(p.get("url"))) for p in load_targets]
+    result = {
+        "measured_at": now_iso(),
+        "k6": _k6_path() or "",
+        "browser": browser,
+        "load": k6_results,
+        "note": ("Browser numbers come from the run's own signed-in Playwright session. "
+                 "k6 carries no session, so it measured the pages that answer without a "
+                 "sign-in; signed-in pages have browser numbers only."),
+    }
+    perf_dir = _story_state_dir(story_id) / "performance"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    (perf_dir / "results.json").write_text(json.dumps(result, indent=2, ensure_ascii=False),
+                                           encoding="utf-8")
+    return result
 
 
 def _check_k6_available():
@@ -5719,7 +5953,16 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         "",
     ])
 
-    # Performance section
+    # Performance section: the numbers the run measured, when it measured any
+    perf = {}
+    try:
+        perf = json.loads((_story_state_dir(story_id) / "performance" / "results.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        perf = {}
+    measured_pages = [p for p in (perf.get("browser") or []) if not p.get("error")]
+    loaded_pages = [p for p in (perf.get("load") or []) if not p.get("error")]
+
     exec_lines.extend([
         "## 5. Performance Testing",
         "",
@@ -5727,6 +5970,36 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         f"{'Yes' if k6_info['available'] else 'No — BLOCKED'}",
         "",
     ])
+    if measured_pages:
+        exec_lines += [
+            f"**Measured at:** {perf.get('measured_at', '')}",
+            "",
+            "| Page | TTFB | Largest contentful paint | Full load | Requests |",
+            "|------|------|--------------------------|-----------|----------|",
+        ]
+        for page in measured_pages:
+            def _ms(value):
+                return f"{value} ms" if isinstance(value, (int, float)) else "n/a"
+            exec_lines.append(
+                f"| {page.get('url', '')} | {_ms(page.get('ttfb_ms'))} "
+                f"| {_ms(page.get('lcp_ms'))} | {_ms(page.get('load_ms'))} "
+                f"| {page.get('requests', 'n/a')} |")
+        exec_lines.append("")
+        if loaded_pages:
+            exec_lines += [
+                "**Under k6 load** (GET only, no session, so public pages only):",
+                "",
+                "| Page | Virtual users | Duration | Requests | p95 | TTFB p95 | Failed |",
+                "|------|---------------|----------|----------|-----|----------|--------|",
+            ]
+            for page in loaded_pages:
+                exec_lines.append(
+                    f"| {page.get('url', '')} | {page.get('vus')} | {page.get('duration')} "
+                    f"| {page.get('requests')} | {page.get('p95_ms')} ms "
+                    f"| {page.get('ttfb_p95_ms')} ms | {page.get('failed_rate')} |")
+            exec_lines.append("")
+        exec_lines.append(perf.get("note", ""))
+        exec_lines.append("")
     if k6_info["available"]:
         exec_lines.append(f"**k6 version:** {k6_info['version']}")
         exec_lines.append("")
@@ -7181,6 +7454,12 @@ def main() -> None:
         default="deterministic",
         help="Execution mode: deterministic (default) or ai (AI-enhanced reasoning)",
     )
+    parser.add_argument(
+        "--performance-only",
+        action="store_true",
+        help="Measure the pages the crawl reached (browser timings and a light k6 load) "
+             "and write performance/results.json, then exit. Runs before execution.",
+    )
     args = parser.parse_args()
 
     raw_path = args.story_path
@@ -7189,6 +7468,20 @@ def main() -> None:
     project_config = load_project_adapter(info["project_name"])
     stage_order = load_workflow_stages()
     story_id = info["story_id"]
+
+    if args.performance_only:
+        pages = [p for p in (_crawl_artifact(story_id).get("pages") or [])
+                 if isinstance(p, dict)]
+        if not pages:
+            print("No crawl for this run, so there is nothing to measure.", file=sys.stderr)
+            sys.exit(2)
+        result = _run_performance(story_id, pages)
+        measured = [p for p in result.get("browser", []) if not p.get("error")]
+        loaded = [p for p in result.get("load", []) if not p.get("error")]
+        print(f"Measured {len(measured)} page(s) in a browser, "
+              f"{len(loaded)} under k6 load. Written to "
+              f"shared-state/{story_id}/performance/results.json")
+        sys.exit(0)
 
     # Every stage runs through its own agent, and the orchestrator reviews the
     # output before it can stand in the report.

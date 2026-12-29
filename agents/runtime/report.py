@@ -262,8 +262,50 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
                 add("**Picture:** none was kept for this test.")
                 add("")
 
-    # 4. Out of reach --------------------------------------------------------
-    add("## 4. What stayed out of reach")
+    # 4. Performance ---------------------------------------------------------
+    add("## 4. Performance")
+    add("")
+    perf = {}
+    try:
+        perf = json.loads((root / "shared-state" / story_id / "performance" / "results.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        perf = {}
+    measured = [p for p in (perf.get("browser") or []) if not p.get("error")]
+    loaded = [p for p in (perf.get("load") or []) if not p.get("error")]
+    if measured:
+        add(f"Measured at {perf.get('measured_at', '')}, in a real browser on the run's "
+            "own session, and under a light k6 load for the pages that answer without one.")
+        add("")
+        add("| Page | TTFB | Largest contentful paint | Full load | Requests |")
+        add("|------|------|--------------------------|-----------|----------|")
+        for page in measured:
+            def _ms(value):
+                return f"{value} ms" if isinstance(value, (int, float)) else "n/a"
+            add(f"| {page.get('url', '')} | {_ms(page.get('ttfb_ms'))} "
+                f"| {_ms(page.get('lcp_ms'))} | {_ms(page.get('load_ms'))} "
+                f"| {page.get('requests', 'n/a')} |")
+        add("")
+        if loaded:
+            add("**Under k6 load** (GET only, no session, so public pages only):")
+            add("")
+            add("| Page | Virtual users | Duration | Requests | p95 | TTFB p95 | Failed |")
+            add("|------|---------------|----------|----------|-----|----------|--------|")
+            for page in loaded:
+                add(f"| {page.get('url', '')} | {page.get('vus')} | {page.get('duration')} "
+                    f"| {page.get('requests')} | {page.get('p95_ms')} ms "
+                    f"| {page.get('ttfb_p95_ms')} ms | {page.get('failed_rate')} |")
+            add("")
+        if perf.get("note"):
+            add(perf["note"])
+            add("")
+    else:
+        add("This run measured no page performance: the performance step ran before "
+            "execution and wrote nothing, so there are no numbers to report.")
+        add("")
+
+    # 5. Out of reach --------------------------------------------------------
+    add("## 5. What stayed out of reach")
     add("")
     intake = _read(root / "shared-state" / story_id / "story-intake.md")
     unreached = [line.strip().lstrip("- ").strip() for line in intake.splitlines()
@@ -275,13 +317,13 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
                for reason in [info.get("blocked_reason") or info.get("failed_reason")]]
     lines.extend(_fmt_list(blocked, "No stage reported a blocker."))
     execution_text = _read(root / "shared-state" / story_id / "execution" / "run-report.md")
-    if re.search(r"k6 available:\s*NO", execution_text, re.I):
+    if not measured and re.search(r"k6 available:\s*NO", execution_text, re.I):
         add("- Performance testing was not run: k6 is not installed in this environment. "
             "The scripts were generated and never executed.")
     add("")
 
     # 5. Not claimed ---------------------------------------------------------
-    add("## 5. What this report does not claim")
+    add("## 6. What this report does not claim")
     add("")
     add("- It does not claim the product is good or bad beyond the assertions listed above.")
     add("- A passing test proves only what its assertion says, on the page it visited.")
@@ -292,7 +334,7 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
     add("")
 
     # 6. Artifacts -----------------------------------------------------------
-    add("## 6. Artifacts")
+    add("## 7. Artifacts")
     add("")
     for name in config.known_stages():
         info = stages.get(name) or {}

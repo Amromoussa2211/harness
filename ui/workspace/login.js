@@ -44,6 +44,29 @@ function report(result) {
     const page = await context.newPage();
     const loginUrl = process.env.QA_LOGIN_URL || base;
     await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+    // Hosted logins (Auth0, Okta, Entra) redirect before any field exists: the app
+    // loads, then sends the browser to the identity provider. Wait for the form
+    // instead of deciding there is nothing to sign in to.
+    async function waitForSignInForm(maxMs = 45000) {
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline) {
+        const fields = page.locator(
+          'input[type="password"]:visible, input[type="email"]:visible, input[type="tel"]:visible, '
+          + 'input[name*="phone" i]:visible, input[name*="user" i]:visible, '
+          + 'input[name*="email" i]:visible, input[type="text"]:visible'
+        );
+        if (await fields.count() > 0) return true;
+        await page.waitForTimeout(1000);
+      }
+      return false;
+    }
+    const formAppeared = await waitForSignInForm();
+    if (!formAppeared) {
+      report({ ok: false, reason: 'no sign-in form appeared, on this page or after a '
+        + 'redirect, so there was nothing to sign in to' });
+      return;
+    }
     const code = process.env.QA_LOGIN_CODE || '';
     const passwordField = page.locator('input[type="password"]').first();
     const codeField = page.locator(
@@ -188,8 +211,14 @@ function report(result) {
       if (await submit.count()) await submit.click();
       else await page.keyboard.press('Enter');
     }
+    // Come back from the identity provider before deciding anything: the app is the
+    // thing that has to be loaded when this returns.
+    const appHost = new URL(base).host;
+    await page.waitForURL((target) => {
+      try { return new URL(target).host === appHost; } catch (e) { return false; }
+    }, { timeout: 45000 }).catch(() => {});
     await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(1500);
 
     const stillThere = await page.locator(
       'input[type="password"], input[autocomplete="one-time-code"], input[name*="code" i]'
