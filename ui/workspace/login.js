@@ -51,40 +51,107 @@ function report(result) {
     ).first();
     const hasPassword = await passwordField.count() > 0;
     const hasCode = await codeField.count() > 0;
-    if (!hasPassword && !hasCode) {
-      report({ ok: false, reason: 'the page shows no password field and no code field, so there '
-        + 'was nothing on it to sign in to' });
+    const identifierField = page.locator(
+      'input[type="email"]:visible, input[type="tel"]:visible, input[name*="phone" i]:visible, '
+      + 'input[name*="user" i]:visible, input[name*="email" i]:visible, input[type="text"]:visible'
+    ).first();
+    const hasIdentifier = await identifierField.count() > 0;
+    if (!hasPassword && !hasCode && !hasIdentifier) {
+      report({ ok: false, reason: 'the page shows no field to sign in with, so there was '
+        + 'nothing on it to sign in to' });
       return;
     }
-    if (hasCode && !hasPassword && !code) {
+    // The submit control, not the first button in the form: country pickers and
+    // visibility toggles are buttons too.
+    async function pickSubmit(target) {
+      const typed = target.locator('button[type="submit"]:visible').first();
+      if (await typed.count()) return typed;
+      const named = target.locator('button:visible', {
+        hasText: /send|continue|sign in|log in|submit|verify|ابعتي|متابعة|دخول|تأكيد|تحقق/i,
+      }).first();
+      if (await named.count()) return named;
+      return target.locator('button:visible').last();
+    }
+
+    const screenCode = process.env.QA_LOGIN_SCREEN_CODE === '1';
+    if (hasCode && !hasPassword && !code && !screenCode) {
       report({ ok: false, needs_code: true,
         reason: 'this site signs in with a one-time code, so it needs the code as well' });
       return;
     }
-    const userField = page.locator(
-      'input[type="email"], input[type="tel"], input[name*="phone" i], input[name*="user" i], '
-      + 'input[name*="email" i], input[id*="user" i], input[type="text"]'
-    ).first();
+
+    // Some demo builds print the code on the page. Read it from what is on screen.
+    async function codeFromScreen(exclude) {
+      const digits = (exclude || '').replace(/\D/g, '');
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const text = (await page.locator('body').innerText().catch(() => '')) || '';
+        const found = (text.match(/\b\d{4,8}\b/g) || [])
+          .filter((value) => !digits.includes(value)
+                          && !digits.includes(value.replace(/^0+/, '')));
+        found.sort((a, b) => Math.abs(6 - a.length) - Math.abs(6 - b.length));
+        if (found.length) return found[0];
+        await page.waitForTimeout(1500);
+      }
+      return '';
+    }
+
+    async function typeCode(value) {
+      // Wait for the code boxes to render: a hidden input with the same name often
+      // exists before the visible ones do.
+      // One box per digit: some widgets report a box that :visible does not accept,
+      // so count the real inputs instead of trusting the pseudo-class.
+      const boxes = page.locator(
+        'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"])'
+      );
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const count = await boxes.count();
+        if (count >= value.length && count > 1) {
+          for (let index = 0; index < value.length; index += 1) {
+            await boxes.nth(index).click({ timeout: 5000 }).catch(() => {});
+            await boxes.nth(index).fill(value[index], { timeout: 5000 }).catch(async () => {
+              await page.keyboard.type(value[index]);
+            });
+          }
+          return true;
+        }
+        const field = page.locator(
+          'input[name="code"]:visible, input[autocomplete="one-time-code"]:visible, '
+          + 'input[name*="code" i]:visible, input[type="tel"]:visible'
+        ).first();
+        if (await field.count()) {
+          await field.fill(value);
+          return true;
+        }
+        await page.waitForTimeout(1200);
+      }
+      return false;
+    }
+    const userField = identifierField;
     if (await userField.count() > 0) await userField.fill(username);
     if (hasPassword) {
       await passwordField.fill(password);
       await passwordField.press('Enter');
     } else {
-      // A code flow: ask for the code first, then submit it.
-      const sendButton = page.locator('button[type="submit"], button').first();
+      // A code flow: send the identifier first, then submit the code it shows.
+      const sendButton = await pickSubmit(page);
       if (await sendButton.count() > 0) await sendButton.click();
       await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
-      await page.waitForTimeout(1500);
-      const codeBox = page.locator(
-        'input[autocomplete="one-time-code"], input[name*="code" i], input[id*="code" i], input[name*="otp" i]'
-      ).first();
-      if (await codeBox.count() === 0) {
+      await page.waitForTimeout(3000);
+      const codeValue = code || (await codeFromScreen(username));
+      if (!codeValue) {
         report({ ok: false, needs_code: true,
-          reason: 'no code field appeared after the phone number was entered' });
+          reason: 'the site asked for a code and none could be read from the page' });
         return;
       }
-      await codeBox.fill(code);
-      await codeBox.press('Enter');
+      const typed = await typeCode(codeValue);
+      if (!typed) {
+        report({ ok: false, needs_code: true,
+          reason: 'the code field did not appear after the phone number was entered' });
+        return;
+      }
+      const submit = await pickSubmit(page);
+      if (await submit.count()) await submit.click();
+      else await page.keyboard.press('Enter');
     }
     await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
     await page.waitForTimeout(1200);

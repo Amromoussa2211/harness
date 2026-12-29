@@ -1074,6 +1074,86 @@ def _execute_ai_specification(stage_name, story_id, story_source, project_config
     return "completed", [str(art_path)]
 
 
+def _site_facts_from_story(story_source: str, shared_state_dir: Path) -> str:
+    """The pages, forms and controls the crawl saw, in the words of this run's story."""
+    lines: list[str] = []
+    try:
+        story_text = Path(story_source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        story_text = ""
+    for line in story_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("- Explored", "- Derived", "- Page title", "- Forms found",
+                                "- Headings found", "- Sign-in page", "- Not reached",
+                                "- Sample links")):
+            lines.append(stripped)
+        elif stripped.startswith("Evidence: form on "):
+            lines.append("- " + stripped)
+        elif re.match(r"^###\s+EX-\d+", stripped):
+            lines.append("")
+            lines.append(stripped.lstrip("# ").strip())
+        elif stripped.startswith("- ") and lines and lines[-1].startswith("- "):
+            lines.append(stripped)
+    intake = shared_state_dir / "story-intake.md"
+    if intake.exists():
+        for line in intake.read_text(errors="replace").splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("- Explored", "- Sign-in page", "- Not reached")):
+                lines.append(stripped)
+    return "\n".join(dict.fromkeys(lines))[:6000]
+
+
+def _write_ai_scenarios_as_test_design(story_id: str, scenarios: list, ai_cfg,
+                                       site_facts: str) -> str:
+    """Turn the model's scenarios into the test design the execution stage executes."""
+    try:
+        existing = load_stage_artifact(story_id, "test-design/output.md")
+    except FileNotFoundError:
+        existing = ""
+    if existing:
+        write_stage_artifact(story_id, "test-design/rule-based.md", existing)
+
+    rows = [
+        f"# Test Design — {story_id}",
+        "",
+        f"**Source:** the model ({ai_cfg.provider} · {ai_cfg.model}), from the site facts "
+        "this run crawled.",
+        "",
+        "| ID | Priority | Name | Description | Linked Spec | Test Level | Automation "
+        "Candidate | Manual Validation Required | Required Test Data | Required Environment "
+        "| Notes |",
+        "|----|----------|------|-------------|-------------|------------|"
+        "----------------------|---------------------------|--------------------|"
+        "---------------------|-------|",
+    ]
+    for index, scenario in enumerate(scenarios, start=1):
+        name = str(scenario.get("name") or f"Scenario {index}").replace("|", "/")
+        description = str(scenario.get("description") or "").replace("|", "/")
+        linked = str(scenario.get("linked_spec") or "").replace("|", "/")
+        level = str(scenario.get("test_level") or "UI").replace("|", "/")
+        automation = str(scenario.get("automation_candidate") or "yes").replace("|", "/")
+        manual = str(scenario.get("manual_validation_required") or "no").replace("|", "/")
+        data = ", ".join(str(item) for item in (scenario.get("required_test_data") or [])) or "None"
+        env = ", ".join(str(item) for item in (scenario.get("required_environment") or [])) or "None"
+        notes = str(scenario.get("notes") or "").replace("|", "/")
+        priority = str(scenario.get("priority") or "").strip().upper()
+        if priority not in ("P0", "P1", "P2", "P3"):
+            lowered = name.lower()
+            priority = ("P1" if any(word in lowered for word in
+                                    ("sign in", "submit", "pay", "checkout", "login"))
+                        else "P2" if "edge" in lowered else "P1")
+        test_id = f"TC-{index:02d}"
+        rows.append(f"| {test_id} | {priority} | {name} | {description} | {linked} | {level} "
+                    f"| {automation} | {manual} | {data} | {env} | {notes} |")
+    rows += ["", "## Where these came from", "",
+             "Every scenario above was written from the crawl this run made:", "",
+             site_facts[:4000] or "(no crawl facts were available)", "",
+             "---", "",
+             "*Scenario text written by the model; the table and the ids are written by "
+             "qa-run so the execution stage can run them.*"]
+    return write_stage_artifact(story_id, "test-design/output.md", "\n".join(rows))
+
+
 def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
                              project_name, project_dir, stage_status):
     """AI-enhanced test design stage."""
@@ -1101,7 +1181,8 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
     grill_art = shared_state_dir / "grill" / "output.md"
     grill_text = grill_art.read_text(errors="replace") if grill_art.exists() else ""
 
-    result = engine.run_test_designer(spec_text, grill_text, project_config)
+    site_facts = _site_facts_from_story(story_source, shared_state_dir)
+    result = engine.run_test_designer(spec_text, grill_text, project_config, site_facts)
 
     art_dir = shared_state_dir / "ai-test-design"
     art_dir.mkdir(parents=True, exist_ok=True)
@@ -1169,6 +1250,17 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
 
     content = "\n".join(md_lines)
     art_path.write_text(content, encoding="utf-8")
+
+    # The scenarios the model wrote are the ones this run should execute: write them
+    # into test-design/output.md in the table the execution stage reads. The rule-based
+    # design stays next to it, so nothing is lost.
+    if result.status == "success" and output.get("scenarios"):
+        table_art = _write_ai_scenarios_as_test_design(story_id, output["scenarios"],
+                                                       ai_cfg, site_facts)
+        if table_art:
+            md_lines.append("")
+            md_lines.append(f"**Executed as:** {table_art}")
+            art_path.write_text("\n".join(md_lines), encoding="utf-8")
 
     # Also write engine-result.json for run isolation traceability
     json_path = art_dir / "engine-result.json"

@@ -821,7 +821,8 @@ function renderRun() {
     const payload = {
       username: $('#credUser').value.trim(),
       password: $('#credSecret').value,
-      code: ($('#credCode') || {}).value || '',
+      code: (($('#credCode') || {}).value || '').trim(),
+      screen_code: !!(($('#credCode') || {}).value || '').trim() === false,
     };
     try {
       const result = await api(`/api/runs/${run.id}/credentials`, {
@@ -954,7 +955,7 @@ function renderCredentialRequest(run) {
         <input id="credUser" type="text" autocomplete="off" spellcheck="false">
         <label for="credSecret">${asksCode ? 'Password <span class="opt">only if the site asks for one</span>' : 'Password'}</label>
         <input id="credSecret" type="password" autocomplete="off">
-        ${asksCode ? '<label for="credCode">One-time code <span class="opt">if the site asks for one</span></label><input id="credCode" type="text" inputmode="numeric" autocomplete="off">' : ''}
+        ${asksCode ? '<label for="credCode">One-time code <span class="opt">leave empty if the site shows it on screen</span></label><input id="credCode" type="text" inputmode="numeric" autocomplete="off">' : ''}
       </div>
       <p class="cred-note">
         Stored encrypted with this site's project, the same place the harness keeps any other
@@ -983,7 +984,9 @@ function renderCoverage(run) {
         <span><strong>${esc(c.pages_ok)}</strong> answered</span>
         <span><strong>${esc(c.forms_found)}</strong> form(s)</span>
         <span><strong>${esc(c.stories)}</strong> scenarios</span>
-        <span><strong>${esc(c.added_by_rules || 0)}</strong> added by rules</span>
+        <span><strong>${esc(c.scenarios || c.stories)}</strong> written</span>
+        <span><strong>${esc(c.scenario_source === 'model' ? (c.model_scenarios || c.scenarios || 0)
+          : (c.added_by_rules || 0))}</strong> ${c.scenario_source === 'model' ? 'from the model' : 'added by rules'}</span>
       </div>
       ${limits ? `<div class="coverage-limits"><span>What limited it</span><ul>${limits}</ul></div>` : ''}
     </section>`;
