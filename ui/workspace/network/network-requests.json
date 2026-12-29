@@ -1,0 +1,230 @@
+{
+  "storyId": "unknown",
+  "capturedAt": "2026-12-29T07:44:10.254Z",
+  "requests": [
+    {
+      "url": "https://www.saucedemo.com/login.html",
+      "method": "GET",
+      "resourceType": "document",
+      "headers": {
+        "accept-language": "en-US",
+        "upgrade-insecure-requests": "1",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "timestamp": 1798530244842
+    },
+    {
+      "url": "https://www.saucedemo.com/?/login.html",
+      "method": "GET",
+      "resourceType": "document",
+      "headers": {
+        "accept-language": "en-US",
+        "referer": "https://www.saucedemo.com/login.html",
+        "upgrade-insecure-requests": "1",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Linux\""
+      },
+      "timestamp": 1798530244895
+    },
+    {
+      "url": "https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500",
+      "method": "GET",
+      "resourceType": "stylesheet",
+      "headers": {
+        "sec-ch-ua-platform": "\"Linux\"",
+        "referer": "https://www.saucedemo.com/",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "accept-language": "en-US",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "timestamp": 1798530244944
+    },
+    {
+      "url": "https://www.saucedemo.com/assets/index-BTmmsA38.js",
+      "method": "GET",
+      "resourceType": "script",
+      "headers": {
+        "origin": "https://www.saucedemo.com",
+        "sec-ch-ua-platform": "\"Linux\"",
+        "referer": "https://www.saucedemo.com/?/login.html",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "accept-language": "en-US",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "timestamp": 1798530244944
+    },
+    {
+      "url": "https://www.saucedemo.com/assets/index-aSZoiKGF.css",
+      "method": "GET",
+      "resourceType": "stylesheet",
+      "headers": {
+        "origin": "https://www.saucedemo.com",
+        "sec-ch-ua-platform": "\"Linux\"",
+        "referer": "https://www.saucedemo.com/?/login.html",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"",
+        "accept-language": "en-US",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "timestamp": 1798530244944
+    }
+  ],
+  "responses": [
+    {
+      "url": "https://www.saucedemo.com/login.html",
+      "method": "GET",
+      "status": 404,
+      "requestTimestamp": 1798530244842,
+      "responseTimestamp": 1798530244858,
+      "headers": {
+        "accept-ranges": "bytes",
+        "access-control-allow-origin": "*",
+        "age": "21",
+        "content-encoding": "gzip",
+        "content-length": "1436",
+        "content-type": "text/html; charset=utf-8",
+        "date": "Tue, 29 Dec 2026 07:44:04 GMT",
+        "etag": "W/\"6b2a70ce-d56\"",
+        "server": "GitHub.com",
+        "vary": "Accept-Encoding",
+        "via": "1.1 varnish",
+        "x-cache": "HIT",
+        "x-cache-hits": "1",
+        "x-fastly-request-id": "41742148e8291ad852ad8eaf399b6a450ae15988",
+        "x-github-edge-region": "westus2",
+        "x-github-request-id": "1E7C:2CCD51:2D36C8:48D6A9:6B3364AF",
+        "x-proxy-cache": "MISS",
+        "x-served-by": "cache-bfi-kbfi7400066-BFI",
+        "x-timer": "S1798530245.884142,VS0,VE3"
+      }
+    },
+    {
+      "url": "https://www.saucedemo.com/?/login.html",
+      "method": "GET",
+      "status": 200,
+      "requestTimestamp": 1798530244895,
+      "responseTimestamp": 1798530244911,
+      "headers": {
+        "accept-ranges": "bytes",
+        "access-control-allow-origin": "*",
+        "age": "21",
+        "cache-control": "max-age=600",
+        "content-encoding": "gzip",
+        "content-length": "725",
+        "content-type": "text/html; charset=utf-8",
+        "date": "Tue, 29 Dec 2026 07:44:04 GMT",
+        "etag": "W/\"6b2a70d0-545\"",
+        "expires": "Tue, 29 Dec 2026 07:43:42 GMT",
+        "last-modified": "Tue, 22 Dec 2026 12:45:04 GMT",
+        "server": "GitHub.com",
+        "vary": "Accept-Encoding",
+        "via": "1.1 varnish",
+        "x-cache": "HIT",
+        "x-cache-hits": "1",
+        "x-fastly-request-id": "f09f6ec7c53ccec0ecc5f20c279b6277b3f75449",
+        "x-github-edge-region": "westus2",
+        "x-github-request-id": "1A10:38AA5D:2D5F5D:490553:6B3364AF",
+        "x-proxy-cache": "REVALIDATED",
+        "x-served-by": "cache-bfi-kbfi7400066-BFI",
+        "x-timer": "S1798530245.938257,VS0,VE3"
+      }
+    },
+    {
+      "url": "https://www.saucedemo.com/assets/index-aSZoiKGF.css",
+      "method": "GET",
+      "status": 200,
+      "requestTimestamp": 1798530244944,
+      "responseTimestamp": 1798530244965,
+      "headers": {
+        "x-fastly-request-id": "b6a0a9119df02827b2ebf8c9e6e6c6a5329d0e20",
+        "content-encoding": "gzip",
+        "etag": "W/\"6b2a70d0-72ef\"",
+        "age": "472",
+        "x-github-request-id": "C2B8:10A8D7:2DAF60:494ED1:6B3362C6",
+        "expires": "Tue, 29 Dec 2026 07:35:48 GMT",
+        "x-proxy-cache": "HIT",
+        "x-cache": "HIT",
+        "date": "Tue, 29 Dec 2026 07:44:04 GMT",
+        "content-type": "text/css; charset=utf-8",
+        "last-modified": "Tue, 22 Dec 2026 12:45:04 GMT",
+        "x-served-by": "cache-bfi-kbfi7400066-BFI",
+        "x-cache-hits": "1",
+        "vary": "Accept-Encoding",
+        "cache-control": "max-age=600",
+        "x-github-edge-region": "westus2",
+        "x-timer": "S1798530245.978454,VS0,VE2",
+        "via": "1.1 varnish",
+        "accept-ranges": "bytes",
+        "access-control-allow-origin": "*",
+        "content-length": "10726",
+        "x-origin-cache": "HIT",
+        "server": "GitHub.com"
+      }
+    },
+    {
+      "url": "https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500",
+      "method": "GET",
+      "status": 200,
+      "requestTimestamp": 1798530244944,
+      "responseTimestamp": 1798530244987,
+      "headers": {
+        "content-encoding": "gzip",
+        "x-content-type-options": "nosniff",
+        "expires": "Tue, 29 Dec 2026 07:44:05 GMT",
+        "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000",
+        "date": "Tue, 29 Dec 2026 07:44:05 GMT",
+        "content-type": "text/css; charset=utf-8",
+        "vary": "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site",
+        "last-modified": "Tue, 29 Dec 2026 07:06:03 GMT",
+        "x-frame-options": "SAMEORIGIN",
+        "strict-transport-security": "max-age=31536000",
+        "link": "<https://fonts.gstatic.com>; rel=preconnect; crossorigin",
+        "cache-control": "private, max-age=86400, stale-while-revalidate=604800",
+        "timing-allow-origin": "*",
+        "cross-origin-opener-policy": "same-origin-allow-popups",
+        "cross-origin-resource-policy": "cross-origin",
+        "access-control-allow-origin": "*",
+        "x-xss-protection": "0",
+        "server": "ESF"
+      }
+    },
+    {
+      "url": "https://www.saucedemo.com/assets/index-BTmmsA38.js",
+      "method": "GET",
+      "status": 200,
+      "requestTimestamp": 1798530244944,
+      "responseTimestamp": 1798530245013,
+      "headers": {
+        "x-fastly-request-id": "9b6e7181e281317580d71afc66870bc4c9d769cc",
+        "content-encoding": "gzip",
+        "etag": "W/\"6b2a70ce-85acd\"",
+        "age": "33",
+        "x-github-request-id": "893E:343FCA:2DD401:497975:6B336485",
+        "expires": "Tue, 29 Dec 2026 07:48:56 GMT",
+        "x-proxy-cache": "HIT",
+        "x-cache": "HIT",
+        "date": "Tue, 29 Dec 2026 07:44:04 GMT",
+        "content-type": "application/javascript; charset=utf-8",
+        "last-modified": "Tue, 22 Dec 2026 12:45:02 GMT",
+        "x-served-by": "cache-bfi-kbfi7400066-BFI",
+        "x-cache-hits": "1",
+        "vary": "Accept-Encoding",
+        "cache-control": "max-age=600",
+        "x-github-edge-region": "westus2",
+        "x-timer": "S1798530245.978433,VS0,VE1",
+        "via": "1.1 varnish",
+        "accept-ranges": "bytes",
+        "access-control-allow-origin": "*",
+        "content-length": "176241",
+        "server": "GitHub.com"
+      }
+    }
+  ]
+}

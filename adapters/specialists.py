@@ -473,6 +473,20 @@ class PlaywrightAgent:
         # Parse test results from stdout if available
         test_results = self._parse_playwright_output(raw.get("stdout", ""))
 
+        # Suite-level verdict. A scenario with no per-test record must never be
+        # reported as passed on its own: the command's exit code decides.
+        combined = (raw.get("stdout", "") or "") + "\n" + (raw.get("stderr", "") or "")
+        suite_exit = raw.get("exit_code", 1)
+        no_tests = "No tests found" in combined
+        if no_tests:
+            suite_status, suite_note = "blocked", "Playwright collected no tests from the generated spec."
+        elif suite_exit == 0:
+            suite_status, suite_note = "passed", "Suite passed (no per-test record parsed)."
+        else:
+            tail = "\n".join(line for line in combined.splitlines() if line.strip())[-1200:]
+            suite_status = "failed"
+            suite_note = tail or f"Test command exited with {suite_exit}."
+
         # Map to scenarios
         results = []
         for scenario in scenarios:
@@ -497,19 +511,19 @@ class PlaywrightAgent:
                     working_directory=str(self.target_path),
                 ))
             else:
-                # Test passed (no failure record found)
+                # No per-test record for this scenario — fall back to the suite verdict
                 results.append(ExecutionResult(
-                    status="passed",
+                    status=suite_status,
                     command=cmd,
                     scenario_id=sid,
                     scenario_name=sname,
-                    exit_code=0,
+                    exit_code=suite_exit,
                     duration=raw.get("duration", 0),
-                    stdout="",
-                    stderr="",
-                    classification="SAFE",
+                    stdout=raw.get("stdout", "")[:2000],
+                    stderr=suite_note,
+                    classification="SAFE" if suite_status == "passed" else "UNKNOWN",
                     working_directory=str(self.target_path),
-                    additional={"note": "Test passed (no failure record in output)"},
+                    additional={"note": suite_note[:500]},
                 ))
 
         return results

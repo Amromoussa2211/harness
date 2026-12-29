@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QA Harness</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='24' font-size='24'>◈</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="mark">◈</span>
+    <div>
+      <h1>QA Harness</h1>
+      <p>a site or a story in · fourteen stages · one report out</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <div class="chips" id="healthChips"></div>
+    <button class="ghost" id="themeBtn" title="Switch theme">◐</button>
+    <button class="ghost" id="settingsBtn">Settings</button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ── left: new run + history ─────────────────────────────────────── -->
+  <aside class="sidebar">
+    <section class="panel">
+      <h2>New run</h2>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-kind="url" role="tab">Site URL</button>
+        <button class="tab" data-kind="story" role="tab">User story</button>
+        <button class="tab" data-kind="ticket" role="tab" id="ticketTab" hidden>Ticket</button>
+      </div>
+
+      <form id="runForm" autocomplete="off">
+        <div class="field" data-kind="url">
+          <label for="urlInput">Site to test</label>
+          <input id="urlInput" name="url" type="text" placeholder="https://example.com" spellcheck="false">
+          <p class="hint">The harness fetches the page first and writes the story from what is really there.</p>
+        </div>
+
+        <div class="field">
+          <label for="projectSelect">Project <span class="opt">optional</span></label>
+          <select id="projectSelect"><option value="">No project — ad-hoc run</option></select>
+          <p class="hint" id="projectHint">A project carries the site's base URL and its test credentials,
+            so a run behind a login can sign in before the tests.</p>
+        </div>
+
+        <div class="field" data-kind="story" hidden>
+          <label for="titleInput">Title <span class="opt">optional</span></label>
+          <input id="titleInput" name="title" type="text" placeholder="Checkout — guest order">
+          <label for="storyInput">User story</label>
+          <textarea id="storyInput" name="story" rows="4"
+            placeholder="As a shopper, I want to pay as a guest, so that I don't have to create an account."></textarea>
+          <label for="acceptanceInput">Acceptance criteria <span class="opt">optional</span></label>
+          <textarea id="acceptanceInput" name="acceptance" rows="4"
+            placeholder="### AC1 — Guest checkout&#10;Given a cart with one item&#10;When I choose guest checkout and pay&#10;Then the order is placed and a confirmation shows"></textarea>
+          <label for="storyUrlInput">Site under test <span class="opt">optional</span></label>
+          <input id="storyUrlInput" name="story_url" type="text" placeholder="https://example.com" spellcheck="false">
+        </div>
+
+        <div class="field" data-kind="ticket" hidden>
+          <label for="ticketProvider">Ticket from</label>
+          <select id="ticketProvider"></select>
+          <label for="ticketIdInput">Ticket id</label>
+          <input id="ticketIdInput" type="text" placeholder="86a1b2c3d4 or PROJ-123" spellcheck="false">
+          <p class="hint">The title, the description and the acceptance criteria (when the ticket carries them)
+            become the story. The token stays on this machine.</p>
+          <button type="button" class="ghost wide" id="fetchTicketBtn">Fetch ticket</button>
+          <div class="ticket-preview" id="ticketPreview" hidden></div>
+          <label for="ticketUrlInput">Site under test <span class="opt">optional</span></label>
+          <input id="ticketUrlInput" type="text" placeholder="https://example.com" spellcheck="false">
+        </div>
+
+        <div class="field">
+          <label for="deviceSelect">Target</label>
+          <select id="deviceSelect"></select>
+          <div class="segmented" id="platformSwitch" style="margin-top:8px">
+            <button type="button" class="seg active" data-platform="web">Web</button>
+            <button type="button" class="seg" data-platform="android" id="nativeBtn">Android (native)</button>
+          </div>
+          <p class="hint" id="deviceHint">The same engine with a phone viewport and a phone user agent.</p>
+        </div>
+
+        <div class="field">
+          <label>How the stages run</label>
+          <div class="segmented" id="modeSwitch">
+            <button type="button" class="seg active" data-mode="ai">AI-assisted</button>
+            <button type="button" class="seg" data-mode="deterministic">Deterministic</button>
+          </div>
+          <p class="hint" id="modeHint">Each stage runs its built-in rules, then the configured model reasons over it.</p>
+        </div>
+
+        <button class="primary" id="startBtn" type="submit">Run the harness</button>
+        <p class="form-error" id="formError" hidden></p>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2>Runs</h2>
+      <ul class="runlist" id="runList"><li class="empty">No runs yet.</li></ul>
+    </section>
+  </aside>
+
+  <!-- ── right: the run ─────────────────────────────────────────────── -->
+  <section class="content" id="content">
+    <div class="placeholder" id="placeholder">
+      <div class="placeholder-inner">
+        <span class="big-mark">◈</span>
+        <h2>Nothing running</h2>
+        <p>Give it a site URL or paste a user story. It walks the fourteen stages and shows you every one of them as it lands.</p>
+      </div>
+    </div>
+    <article id="runView" hidden></article>
+  </section>
+</main>
+
+<!-- settings drawer -->
+<div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+<aside class="drawer" id="drawer" hidden>
+  <div class="drawer-head">
+    <h2>Model &amp; provider</h2>
+    <button class="ghost" id="drawerClose">✕</button>
+  </div>
+  <p class="drawer-note">
+    One setting for the whole harness. OpenRouter free models are tried in order and the
+    next one takes over when a model rate-limits, times out or answers with something that
+    is not JSON. A local model is the last link when there is no network.
+  </p>
+  <form id="settingsForm" autocomplete="off">
+    <div class="field">
+      <label for="providerSelect">Provider</label>
+      <select id="providerSelect">
+        <option value="openrouter">OpenRouter free models</option>
+        <option value="openai-compatible">OpenAI-compatible endpoint</option>
+        <option value="noop">No model (demo)</option>
+      </select>
+    </div>
+
+    <div class="group" data-provider="openrouter">
+      <div class="field">
+        <label>API key <span class="opt" id="keyState">not set</span></label>
+        <input id="apiKeyInput" type="password" placeholder="paste a key to store it server-side" spellcheck="false">
+        <p class="hint">Read from <code>OPENROUTER_API_KEY</code>, then <code>ui/openrouter.key</code>,
+          then this form — server-side only, never sent back to the page.</p>
+      </div>
+      <div class="field">
+        <label for="pinnedInput">Pin a model <span class="opt">optional</span></label>
+        <input id="pinnedInput" type="text" placeholder="openrouter/free" spellcheck="false">
+      </div>
+      <div class="field">
+        <label>Fallback chain <span class="opt" id="chainState"></span></label>
+        <ol class="chain" id="chainList"></ol>
+      </div>
+    </div>
+
+    <div class="group" data-provider="openai-compatible">
+      <div class="field">
+        <label for="baseUrlInput">Base URL</label>
+        <input id="baseUrlInput" type="text" placeholder="http://localhost:11434/v1" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="modelInput">Model</label>
+        <input id="modelInput" type="text" placeholder="llama3.1" spellcheck="false">
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="field">
+        <label>Local fallback <span class="opt">last resort, no network needed</span></label>
+        <input id="localBaseInput" type="text" placeholder="http://localhost:11434/v1" spellcheck="false">
+        <input id="localModelInput" type="text" placeholder="llama3.1" spellcheck="false" style="margin-top:8px">
+      </div>
+      <div class="field">
+        <label for="tempInput">Temperature</label>
+        <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.3">
+      </div>
+    </div>
+
+    <button class="primary" type="submit">Save</button>
+  </form>
+
+  <section class="integrations" id="integrationsPanel">
+    <div class="drawer-head">
+      <h2>Integrations</h2>
+      <span class="int-summary" id="intSummary">nothing connected</span>
+    </div>
+    <p class="drawer-note">
+      Connect ClickUp or Jira and a run can start from a ticket instead of a pasted story.
+      Tokens are stored on this machine only — never in the repo, never sent back to this page.
+    </p>
+
+    <div class="integration" data-provider="clickup">
+      <div class="integration-head">
+        <span class="int-name">ClickUp</span>
+        <span class="int-state" id="clickupState"><span class="dot"></span>not connected</span>
+      </div>
+      <div class="field">
+        <label for="clickupToken">API token</label>
+        <input id="clickupToken" type="password" placeholder="pk_… paste the personal token" spellcheck="false">
+        <p class="hint">ClickUp → Settings → Apps → API token. Sent as a plain <code>Authorization</code> header.</p>
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="clickupConnect">Connect</button>
+        <button class="ghost small" type="button" id="clickupRevoke" hidden>Revoke</button>
+      </div>
+    </div>
+
+    <div class="integration" data-provider="jira">
+      <div class="integration-head">
+        <span class="int-name">Jira</span>
+        <span class="int-state" id="jiraState"><span class="dot"></span>not connected</span>
+      </div>
+      <div class="field">
+        <label for="jiraSite">Site</label>
+        <input id="jiraSite" type="text" placeholder="https://your-team.atlassian.net" spellcheck="false">
+        <label for="jiraEmail">Account email</label>
+        <input id="jiraEmail" type="text" placeholder="you@company.com" spellcheck="false">
+        <label for="jiraToken">API token</label>
+        <input id="jiraToken" type="password" placeholder="paste the API token" spellcheck="false">
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="jiraConnect">Connect</button>
+        <button class="ghost small" type="button" id="jiraRevoke" hidden>Revoke</button>
+      </div>
+    </div>
+
+    <div class="field" id="activeProviderField" hidden>
+      <label>Which one a run uses</label>
+      <div class="segmented" id="activeSwitch"></div>
+    </div>
+    <p class="form-error" id="intError" hidden></p>
+  </section>
+
+  <section class="integrations" id="projectsPanel">
+    <div class="drawer-head">
+      <h2>Projects</h2>
+      <span class="int-summary" id="projSummary">none yet</span>
+    </div>
+    <p class="drawer-note">
+      A project is one site under test: its name, its base URL and, if the site sits behind a
+      login, the test account it should sign in with. Credentials are encrypted before they
+      are written to disk, never sent back to this page, and deleting the project deletes them.
+    </p>
+
+    <div id="projectList" class="project-list"></div>
+
+    <div class="integration" data-provider="new-project">
+      <div class="integration-head">
+        <span class="int-name" id="projectFormTitle">Add a project</span>
+      </div>
+      <div class="field">
+        <label for="projName">Name</label>
+        <input id="projName" type="text" placeholder="Acme store" spellcheck="false">
+        <label for="projBase">Base URL</label>
+        <input id="projBase" type="text" placeholder="https://staging.acme.test" spellcheck="false">
+        <label for="projUser">Test username <span class="opt">optional</span></label>
+        <input id="projUser" type="text" placeholder="qa@acme.test" spellcheck="false">
+        <label for="projSecret">Test password or token <span class="opt">optional</span></label>
+        <input id="projSecret" type="password" placeholder="stored encrypted" spellcheck="false">
+        <label for="projAuth">Send it as</label>
+        <select id="projAuth">
+          <option value="password">Password, typed into the login form</option>
+          <option value="token">Bearer token on every request</option>
+        </select>
+      </div>
+      <div class="int-actions">
+        <button class="primary small" type="button" id="projSave">Save project</button>
+        <button class="ghost small" type="button" id="projReset" hidden>Cancel edit</button>
+      </div>
+    </div>
+    <p class="form-error" id="projError" hidden></p>
+  </section>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

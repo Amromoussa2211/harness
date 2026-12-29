@@ -1,0 +1,12 @@
+{
+  "name": "qa-harness-ui-target",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright target project used by the QA Harness UI: the generated spec runs here against the site under test.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}
