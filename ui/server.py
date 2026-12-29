@@ -958,8 +958,51 @@ def same_site(a: str, b: str) -> bool:
     return pa.netloc == pb.netloc
 
 
-def crawl_site(url: str, user_agent: str = "", max_pages: int = 6) -> dict:
+def render_crawl(url: str, device: str = "desktop", max_pages: int = 6) -> dict | None:
+    """Crawl through a real browser, so a JavaScript app is not read as empty."""
+    node = shutil.which("node")
+    script = WORKSPACE_DIR / "render.js"
+    if not node or not script.exists():
+        return None
+    env = os.environ.copy()
+    if chrome_path():
+        env["PW_CHANNEL"] = "chrome"
+    env["QA_DEVICE"] = device
+    try:
+        proc = subprocess.run([node, str(script), url, str(max_pages)],
+                              cwd=str(WORKSPACE_DIR), env=env, capture_output=True,
+                              text=True, timeout=240)
+        line = (proc.stdout or "").strip().splitlines()
+        data = json.loads(line[-1]) if line else {}
+    except (subprocess.SubprocessError, OSError, json.JSONDecodeError, IndexError):
+        return None
+    if not data.get("ok") or not data.get("pages"):
+        return None
+    pages, flows = [], []
+    for page in data["pages"]:
+        pages.append({
+            "url": page.get("url"),
+            "status": page.get("status"),
+            "ok": bool(page.get("ok")),
+            "title": page.get("title") or "",
+            "headings": [h.get("text") for h in (page.get("headings") or [])][:5],
+            "forms": len(page.get("forms") or []),
+            "links": len(page.get("links") or []),
+            "error": page.get("error") or "",
+        })
+        for form in page.get("forms") or []:
+            flows.append({"page": page.get("url"), "kind": form.get("kind") or "form",
+                          "fields": form.get("fields") or []})
+    return {"start": url, "fetched_at": now_iso(), "rendered": True,
+            "pages": pages, "flows": flows}
+
+
+def crawl_site(url: str, user_agent: str = "", max_pages: int = 6,
+               device: str = "desktop") -> dict:
     """Follow the links a visitor could follow, and keep what each page shows."""
+    rendered = render_crawl(url, device=device, max_pages=max_pages)
+    if rendered:
+        return rendered
     first = fetch_site(url, user_agent=user_agent)
     pages = [first]
     seen = {first.get("final_url") or url}
@@ -1333,7 +1376,8 @@ class Run:
                         self.set_status("exploring")
                         self.log("Exploring: following the site's own links")
                         crawl = crawl_site(self.state["input"]["url"],
-                                           preset["user_agent"])
+                                           preset["user_agent"],
+                                           device=self.state["input"].get("device") or "desktop")
                         self.state["crawl"] = crawl
                         self.state["stories"] = derive_stories(crawl)
                         self.state["needs_login"] = any(
