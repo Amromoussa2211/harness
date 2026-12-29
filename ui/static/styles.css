@@ -620,3 +620,26 @@ button.danger { border-color: var(--red); color: var(--red); }
 button.danger:hover { background: rgba(255, 107, 107, 0.10); }
 button.primary.danger { background: #c0392b; border-color: #c0392b; color: #fff; }
 button.primary.danger:hover { background: #a83226; }
+
+/* ── the sign-in pause ─────────────────────────────────────────────── */
+.cred-panel { margin: 14px 0; padding: 16px; border: 1px solid var(--amber); border-radius: 12px; background: rgba(242, 193, 78, 0.06); }
+.cred-panel h3 { margin: 0 0 8px; font-size: 15px; }
+.cred-panel p { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+.cred-panel code { color: var(--text); }
+.cred-fields { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 8px 12px; align-items: center; margin-bottom: 10px; }
+.cred-fields label { font-size: 12px; color: var(--muted); }
+.cred-fields input { width: 100%; }
+.cred-fields .opt { color: var(--faint); }
+.cred-note { font-size: 11px; color: var(--faint); }
+.cred-actions { display: flex; gap: 10px; }
+
+/* ── coverage: how many tests, and why ─────────────────────────────── */
+.coverage { margin: 14px 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.coverage-head { display: flex; align-items: baseline; justify-content: space-between; }
+.coverage-head h3 { margin: 0 0 8px; font-size: 14px; }
+.coverage-head .count { font-size: 12px; color: var(--muted); }
+.coverage-facts { display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px; color: var(--muted); }
+.coverage-facts strong { color: var(--text); font-size: 15px; }
+.coverage-limits { margin-top: 10px; font-size: 12px; color: var(--muted); }
+.coverage-limits span { text-transform: uppercase; letter-spacing: .06em; font-size: 10px; color: var(--faint); }
+.coverage-limits ul { margin: 4px 0 0; padding-left: 18px; }

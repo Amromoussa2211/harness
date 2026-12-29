@@ -6352,6 +6352,14 @@ def _execute_final_report(stage_name, story_id, story_source, project_config,
     ]
     if story_source:
         lines.append(f"- **Story file:** {story_source}")
+    out_of_reach = [line.strip().lstrip("- ").strip()
+                    for line in (intake_text or "").splitlines()
+                    if line.strip().startswith("- Not reached:")]
+    if out_of_reach:
+        lines += ["", "**What stayed out of reach in this run:**", ""]
+        lines += [f"- {item}" for item in out_of_reach]
+        lines += ["", "Nothing behind that sign-in was tested, so this report says nothing "
+                      "about it either way."]
 
     # 2. What ran
     stage_rows = _stage_status_table(story_id)
