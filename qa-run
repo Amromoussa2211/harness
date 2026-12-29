@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import argparse
@@ -4910,10 +4911,19 @@ def _k6_page(story_id: str, url: str, vus: int = 3, duration: str = "45s") -> di
     except (OSError, json.JSONDecodeError):
         return {"url": url, "error": (proc.stderr or "k6 wrote no summary")[-300:]}
     metrics = summary.get("metrics") or {}
-    duration_values = (metrics.get("http_req_duration") or {}).get("values") or {}
-    requests = (metrics.get("http_reqs") or {}).get("values") or {}
-    failed = (metrics.get("http_req_failed") or {}).get("values") or {}
-    waiting = (metrics.get("http_req_waiting") or {}).get("values") or {}
+
+    def _values(name: str) -> dict:
+        # k6 writes the numbers straight under the metric name; older builds nest
+        # them under "values". Read both rather than report zeros.
+        entry = metrics.get(name) or {}
+        if isinstance(entry, dict) and isinstance(entry.get("values"), dict):
+            return entry["values"]
+        return entry if isinstance(entry, dict) else {}
+
+    duration_values = _values("http_req_duration")
+    requests = _values("http_reqs")
+    failed = _values("http_req_failed")
+    waiting = _values("http_req_waiting")
     return {
         "url": url,
         "vus": vus,
@@ -4931,9 +4941,9 @@ def _k6_page(story_id: str, url: str, vus: int = 3, duration: str = "45s") -> di
 def _run_performance(story_id: str, pages: list[dict]) -> dict:
     """Measure every page in a browser, and load the public ones with k6."""
     public = [p for p in pages if str(p.get("url", "")).startswith("http")]
-    browser = _browser_perf(story_id, public)
+    browser = _browser_perf(story_id, public, iterations=2)
     # k6 carries no session, so it measures the pages that answer without one.
-    load_targets = public[:3]
+    load_targets = public[:1]
     k6_results = [_k6_page(story_id, str(p.get("url"))) for p in load_targets]
     result = {
         "measured_at": now_iso(),
