@@ -1240,9 +1240,18 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
             for unc in output["uncertainties"]:
                 md_lines.append(f"- {unc}")
             md_lines.append("")
+    elif result.status == "success" and ai_cfg.provider == "noop":
+        md_lines.append("## No model answered, so the rule-based design stands")
+        md_lines.append("")
+        md_lines.append("The chain fell back to the built-in noop model, whose canned demo "
+                        "scenarios have nothing to do with this site. They were not used: "
+                        "the run keeps the scenarios derived from the crawl "
+                        "(test-design/output.md, rule-based).")
     else:
         md_lines.append(f"## AI Test Design Failed")
         md_lines.append(f"**Error:** {result.error}")
+        md_lines.append("")
+        md_lines.append("The rule-based scenarios in test-design/output.md stand.")
 
     md_lines.append("---")
     md_lines.append("")
@@ -1254,7 +1263,12 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
     # The scenarios the model wrote are the ones this run should execute: write them
     # into test-design/output.md in the table the execution stage reads. The rule-based
     # design stays next to it, so nothing is lost.
-    if result.status == "success" and output.get("scenarios"):
+    # Only a real model answer may replace the rule-based design. The noop provider
+    # emits a canned demo suite (valid login, invalid credentials, dashboard); writing
+    # that over the grounded scenarios would be worse than having no model at all.
+    real_model = (result.status == "success" and output.get("scenarios")
+                  and ai_cfg.provider != "noop")
+    if real_model:
         table_art = _write_ai_scenarios_as_test_design(story_id, output["scenarios"],
                                                        ai_cfg, site_facts)
         if table_art:
