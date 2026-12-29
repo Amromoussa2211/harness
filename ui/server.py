@@ -1160,6 +1160,46 @@ def crawl_site(url: str, user_agent: str = "", max_pages: int = 6,
     }
 
 
+FIELD_WORDS = {
+    "phone": "a phone number", "tel": "a phone number", "mobile": "a phone number",
+    "email": "an email address", "password": "a password", "passcode": "a passcode",
+    "code": "a one-time code", "otp": "a one-time code", "token": "a code",
+    "country": "a country", "name": "a name", "fullname": "a name",
+    "username": "a username", "search": "a search box", "q": "a search box",
+    "address": "an address", "card": "a card number", "amount": "an amount",
+    "date": "a date", "message": "a message",
+}
+
+
+def describe_fields(fields: list) -> tuple[list[str], int]:
+    """What the form asks for, in words. Fields the harness cannot name are counted."""
+    known: list[str] = []
+    unnamed = 0
+    for field in fields:
+        if isinstance(field, dict):
+            raw = str(field.get("name") or field.get("type") or "")
+        else:
+            raw = str(field)
+        name = raw.split(":")[-1].strip().lower()
+        word = FIELD_WORDS.get(name)
+        if word:
+            if word not in known:
+                known.append(word)
+        elif (not name or name in ("type", "input", "text")
+              or name.startswith("$action_id") or re.fullmatch(r"[\w-]{16,}", name)):
+            unnamed += 1
+    return known, unnamed
+
+
+def _page_label(url: str) -> str:
+    """The part of a URL a person would name it by: path plus query."""
+    parsed = urllib.parse.urlparse(url)
+    label = parsed.path or "/"
+    if parsed.query:
+        label += "?" + parsed.query
+    return label
+
+
 def derive_stories(crawl: dict) -> list[dict]:
     """Turn what the crawl saw into stories with criteria and a priority.
 
@@ -1192,24 +1232,39 @@ def derive_stories(crawl: dict) -> list[dict]:
 
         names = ", ".join(field_name(field) for field in fields[:6]) or "no named fields"
         kind = str(flow.get("kind") or "form")
-        haystack = f"{kind} {names} {flow.get('page')}"
+        asked, unnamed = describe_fields(fields)
+        page = flow.get("page")
+        haystack = f"{kind} {names} {page}"
         priority = "P1" if re.search(
             r"(login|signin|sign-in|log-in|checkout|payment|search|signup|register|"
-            r"password|email|cart|order)", haystack, re.I) else "P2"
+            r"password|email|cart|order|phone|code)", haystack, re.I) else "P2"
+        if asked:
+            asks = " and ".join(asked[:3])
+            story_line = (f"As a visitor I want to use the form at {page}, which asks for "
+                          f"{asks}, so that I can complete that step.")
+            title = f"The form at {page} takes {asks}"
+        else:
+            story_line = (f"As a visitor I want to use the form at {page}, so that I can "
+                          "complete that step. The page shows a form, but the harness could "
+                          "not tell from the page what it asks for.")
+            title = f"The form at {page} works"
+        criteria = [f"The form shows the controls the page has: {names}"]
+        if asked:
+            criteria.append(f"The form accepts {asks} and moves the visitor forward")
+        else:
+            criteria.append("A human names what this form asks for before the test can "
+                            "be trusted")
+        if unnamed:
+            criteria.append(f"{unnamed} control(s) on this form carry no name the harness "
+                            "could read, so no assertion is made about them")
+        criteria.append("Submitting with the fields empty shows a validation message, "
+                        "not a crash")
         stories.append({
             "id": f"EX-{index}", "priority": priority,
-            "title": (f"The form on {flow.get('page')} works" if kind == "form"
-                      else f"The {kind} form on {flow.get('page')} works"),
-            "evidence": f"form with fields: {names}",
-            "story": (f"As a visitor I want to submit the form at {flow.get('page')} "
-                      "so that I can complete that step." if kind == "form" else
-                      f"As a visitor I want to submit the {kind} form at "
-                      f"{flow.get('page')} so that I can complete that step."),
-            "criteria": [
-                f"Every field is present and labelled: {names}",
-                "Submitting with the fields empty shows a validation message, not a crash",
-                "Submitting with valid input moves the visitor forward and shows a result",
-            ],
+            "title": title,
+            "evidence": f"form on {page} with fields: {names}",
+            "story": story_line,
+            "criteria": criteria,
         })
         if len(stories) >= 6:
             break
@@ -1221,7 +1276,8 @@ def derive_stories(crawl: dict) -> list[dict]:
         index += 1
         stories.append({
             "id": f"EX-{index}", "priority": "P3",
-            "title": f"{page.get('title') or page.get('url')} is reachable and readable",
+            "title": (f"{page.get('title') or 'the page'} at "
+                      f"{_page_label(page.get('url') or '')} is reachable and readable"),
             "evidence": f"linked from the start page, HTTP {page.get('status')}",
             "story": (f"As a visitor I want to reach {page.get('url')} from the site's own "
                       "links, so that I can use that part of the product."),
@@ -1705,6 +1761,83 @@ class Run:
         return state
 
 
+def evidence_items(run_id: str, story_id: str) -> list[dict]:
+    """The pictures a run left behind, with the test each one belongs to."""
+    folder = STORY_ROOT / story_id / "evidence"
+    items: list[dict] = []
+    if not folder.is_dir():
+        return items
+    for file in sorted(folder.glob("*.png")):
+        match = re.match(r"(TC-[\w-]+?)-", file.name)
+        test_id = match.group(1) if match else ""
+        label = file.stem
+        if test_id:
+            label = label[len(test_id):].strip("-")
+        label = label.replace("-fail", "").replace("-", " ").strip() or "screenshot"
+        items.append({
+            "test_id": test_id,
+            "label": label,
+            "file": file.name,
+            "bytes": file.stat().st_size,
+            "url": f"/api/runs/{run_id}/evidence/{urllib.parse.quote(file.name)}",
+        })
+    return items
+
+
+def reset_preview() -> dict:
+    """Exactly what a clean slate would delete, and nothing else."""
+    runs = sorted(p.name for p in RUNS_DIR.iterdir() if p.is_dir()) if RUNS_DIR.is_dir() else []
+    stories = (sorted(p.name for p in STORY_ROOT.iterdir() if p.is_dir())
+               if STORY_ROOT.is_dir() else [])
+    generated = (sorted(p.name for p in PROJECTS_DIR.iterdir()
+                        if p.is_dir() and p.name.startswith("ui-"))
+                 if PROJECTS_DIR.is_dir() else [])
+    saved = [item.get("id") for item in load_projects().get("projects", [])
+             if item.get("id")]
+    return {
+        "runs": runs,
+        "stories": stories,
+        "generated_projects": generated,
+        "saved_projects": saved,
+        "settings_kept": True,
+        "integrations_kept": True,
+        "counts": {"runs": len(runs), "stories": len(stories),
+                   "generated_projects": len(generated),
+                   "saved_projects": len(saved)},
+    }
+
+
+def reset_run_state(include_saved_projects: bool = False) -> dict:
+    """Delete this app's own run state. Settings, keys and tokens are never touched."""
+    preview = reset_preview()
+    deleted = {"runs": [], "stories": [], "projects": [], "saved_projects": []}
+    with RUNS_LOCK:
+        for run in list(RUNS.values()):
+            run.cancelled = True
+        RUNS.clear()
+    for name in preview["runs"]:
+        target = RUNS_DIR / name
+        shutil.rmtree(target, ignore_errors=True)
+        deleted["runs"].append(name)
+    for name in preview["stories"]:
+        target = STORY_ROOT / name
+        shutil.rmtree(target, ignore_errors=True)
+        deleted["stories"].append(name)
+    for name in preview["generated_projects"]:
+        target = PROJECTS_DIR / name
+        shutil.rmtree(target, ignore_errors=True)
+        deleted["projects"].append(name)
+    if include_saved_projects:
+        data = load_projects()
+        keep = [item for item in data.get("projects", [])
+                if item.get("id") not in preview["saved_projects"]]
+        data["projects"] = keep
+        data["active"] = ""
+        save_projects(data)
+        deleted["saved_projects"] = preview["saved_projects"]
+    return deleted
+
+
 def load_run(run_id: str) -> Run | None:
     with RUNS_LOCK:
         run = RUNS.get(run_id)
@@ -1822,6 +1955,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(integrations_view())
             elif path == "/api/ticket":
                 self.handle_ticket_get(parsed)
+            elif path == "/api/reset/preview":
+                self.send_json(reset_preview())
             elif path == "/api/runs":
                 self.send_json({"runs": all_runs()})
             elif path.startswith("/api/runs/"):
@@ -1841,6 +1976,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.create_run()
             elif path == "/api/settings":
                 self.update_settings()
+            elif path == "/api/reset":
+                body = self.body_json()
+                if not body.get("confirm"):
+                    self.send_json({"error": "reset needs confirm: true"}, 400)
+                    return
+                self.send_json({"deleted": reset_run_state(
+                    bool(body.get("include_saved_projects")))})
             elif path.startswith("/api/projects/"):
                 self.handle_project_post(path)
             elif path.startswith("/api/integrations/"):
@@ -1880,6 +2022,18 @@ class Handler(BaseHTTPRequestHandler):
         what = parts[3] if len(parts) > 3 else ""
         if what == "":
             self.send_json(run.view())
+        elif what == "evidence" and len(parts) > 4:
+            name = urllib.parse.unquote(parts[4])
+            folder = STORY_ROOT / run.state["story_id"] / "evidence"
+            target = (folder / name).resolve()
+            if (not str(target).startswith(str(folder.resolve()))
+                    or target.suffix.lower() != ".png" or not target.is_file()):
+                self.send_json({"error": "no such picture"}, 404)
+                return
+            self.send_file(target, "image/png")
+        elif what == "evidence":
+            self.send_json({"items": evidence_items(run.state.get("run_id") or parts[2],
+                                                     run.state["story_id"])})
         elif what == "artifact":
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             rel = (query.get("path") or [""])[0]

@@ -8,6 +8,7 @@ const state = {
   projectId: '',
   editingProject: null,
   ticket: null,
+  evidence: [],
   runs: [],
   current: null,
   currentRun: null,
@@ -186,10 +187,11 @@ function renderTlsBanner(tls) {
   if (!banner) return;
   if (tls && tls.ok === false) {
     banner.hidden = false;
+    const fix = String(tls.fix || '').replace(/^This Python has no CA certificates\.\s*/, '');
     banner.innerHTML = `<strong>This Python has no CA certificates.</strong>
-      Every https request will fail with CERTIFICATE_VERIFY_FAILED — site intake, the model
-      calls and the execution stage — so a run finishes with nothing usable.
-      <span class="tls-fix">${esc(tls.fix || '')}</span>`;
+      Every https request fails with CERTIFICATE_VERIFY_FAILED, so site intake, the model
+      calls and the execution stage all fail and a run finishes with nothing usable.
+      <span class="tls-fix">${esc(fix)}</span>`;
   } else {
     banner.hidden = true;
   }
@@ -653,6 +655,15 @@ async function startRun(event) {
   }
 }
 
+async function loadEvidence(runId) {
+  try {
+    const data = await api(`/api/runs/${runId}/evidence`);
+    state.evidence = data.items || [];
+  } catch (error) {
+    state.evidence = [];
+  }
+}
+
 async function selectRun(id) {
   state.current = id;
   state.openStage = null;
@@ -662,6 +673,7 @@ async function selectRun(id) {
   } catch (error) {
     state.currentRun = null;
   }
+  await loadEvidence(id);
   renderRunList();
   renderRun();
   syncHash();
@@ -679,6 +691,7 @@ function poll() {
     } catch (error) {
       return;
     }
+    await loadEvidence(state.current);
     renderRun();
     if (!['queued', 'intake', 'exploring', 'running'].includes(state.currentRun.status)) {
       clearInterval(state.pollTimer);
@@ -772,6 +785,7 @@ function renderRun() {
   if (run.intake) parts.push(renderIntake(run));
   if (run.crawl) parts.push(renderExploration(run));
   if (run.stages?.length) parts.push(renderStages(run));
+  parts.push(renderEvidence());
   if (run.final_report) parts.push(renderReport(run));
   if (run.log?.length) parts.push(`
     <details class="log">
@@ -879,6 +893,27 @@ function renderExploration(run) {
     </section>`;
 }
 
+function renderEvidence() {
+  const items = state.evidence || [];
+  if (!items.length) return '';
+  return `
+    <section class="evidence">
+      <div class="evidence-head">
+        <h3>Screenshots from this run</h3>
+        <span class="count">${items.length} picture${items.length === 1 ? '' : 's'}, taken when the test failed</span>
+      </div>
+      <div class="evidence-grid">
+        ${items.map((item) => `
+          <figure class="shot">
+            <a href="${esc(item.url)}" target="_blank" rel="noopener">
+              <img src="${esc(item.url)}" alt="${esc(item.test_id ? item.test_id + ' ' + item.label : item.label)}" loading="lazy">
+            </a>
+            <figcaption><strong>${esc(item.test_id || 'evidence')}</strong> ${esc(item.label)}</figcaption>
+          </figure>`).join('')}
+      </div>
+    </section>`;
+}
+
 function renderStages(run) {
   const completed = run.stages.filter((s) => s.status === 'completed').length;
   const rows = run.stages.map((stage, index) => {
@@ -897,6 +932,8 @@ function renderStages(run) {
           <span class="stage-toggle">${open ? '▾' : '▸'}</span>
           ${stage.model ? `<span class="stage-model" title="model that answered">${esc(stage.model)}</span>` : ''}
           ${stage.preview && !open ? `<span class="stage-preview">${esc(stage.preview)}</span>` : ''}
+          ${stage.name === 'execution' && (state.evidence || []).length
+            ? `<span class="stage-ev">${(state.evidence || []).length} pictures</span>` : ''}
           ${stage.reason ? `<span class="stage-reason">${esc(stage.reason)}</span>` : ''}
         </div>
         ${open ? `<div class="stage-detail" id="detail-${esc(stage.name)}">
@@ -969,7 +1006,82 @@ function renderReport(run) {
     </section>`;
 }
 
+/* ── start clean ─────────────────────────────────────────────────────── */
+
+function resetError(message) {
+  const box = document.getElementById('resetError');
+  if (!box) return;
+  box.textContent = message || '';
+  box.hidden = !message;
+}
+
+async function openReset() {
+  resetError('');
+  const confirm = document.getElementById('resetConfirm');
+  const lead = document.getElementById('resetLead');
+  const list = document.getElementById('resetList');
+  confirm.hidden = false;
+  lead.textContent = 'Reading what would be deleted…';
+  list.innerHTML = '';
+  let preview;
+  try {
+    preview = await api('/api/reset/preview');
+  } catch (error) {
+    lead.textContent = '';
+    confirm.hidden = true;
+    resetError(`Could not read the run folders: ${error.message}`);
+    return;
+  }
+  const counts = preview.counts || {};
+  lead.textContent = `This deletes ${counts.runs} run(s), ${counts.stories} story folder(s) and `
+    + `${counts.generated_projects} generated project folder(s). It cannot be undone.`;
+  const rows = [
+    ['runs/', preview.runs],
+    ['shared-state/', preview.stories],
+    ['projects/ui-*', preview.generated_projects],
+  ];
+  list.innerHTML = rows.map(([label, items]) => `
+    <li><strong>${esc(label)}</strong> ${items.length ? esc(items.slice(0, 6).join(', '))
+      + (items.length > 6 ? ` and ${items.length - 6} more` : '') : '<span class="muted">nothing</span>'}</li>`).join('')
+    + `<li><strong>kept:</strong> settings, model key, integrations and tokens, `
+    + `saved projects and their credentials${counts.saved_projects ? ` (${counts.saved_projects})` : ''}</li>`;
+  document.getElementById('resetSavedProjects').checked = false;
+}
+
+async function doReset() {
+  const button = document.getElementById('resetGo');
+  const includeSaved = document.getElementById('resetSavedProjects').checked;
+  button.disabled = true;
+  button.textContent = 'Deleting…';
+  try {
+    await api('/api/reset', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true, include_saved_projects: includeSaved }),
+    });
+    state.current = null;
+    state.currentRun = null;
+    state.evidence = [];
+    window.location.href = '/';
+  } catch (error) {
+    resetError(`Nothing was deleted: ${error.message}`);
+    button.disabled = false;
+    button.textContent = 'Delete and start clean';
+  }
+}
+
 document.addEventListener('click', async (event) => {
+  if (event.target.id === 'resetBtn') {
+    await openReset();
+    return;
+  }
+  if (event.target.id === 'resetCancel') {
+    document.getElementById('resetConfirm').hidden = true;
+    return;
+  }
+  if (event.target.id === 'resetGo') {
+    await doReset();
+    return;
+  }
   if (event.target.id === 'copyReport') {
     try {
       await navigator.clipboard.writeText(state.currentRun.final_report);

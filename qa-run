@@ -2239,7 +2239,7 @@ def _execute_analysis(stage_name, story_id, story_source, project_config,
 
 def _execute_grill(stage_name, story_id, story_source, project_config,
                    project_name, project_dir, stage_status):
-    """Stage 4: QA Grill — critically review the requirement and produce a grill report.
+    """Stage 4: QA Grill — read the story critically and write down what it does not say.
 
     Inputs: story-intake.md, discovery/output.md, analysis/output.md, project.yaml
     Outputs: shared-state/<story-id>/grill/output.md, grill/questions.md
@@ -2247,13 +2247,23 @@ def _execute_grill(stage_name, story_id, story_source, project_config,
     """
     try:
         intake_text = load_stage_artifact(story_id, "story-intake.md")
-        discovery_text = load_stage_artifact(story_id, "discovery/output.md")
         analysis_text = load_stage_artifact(story_id, "analysis/output.md")
     except FileNotFoundError as e:
         return "blocked", [f"Missing input: {e}"]
 
     grill_sections = parse_markdown_sections(analysis_text)
-    user_story = grill_sections.get("Requirement Summary", "").strip() or "(See intake)"
+    intake_sections = parse_markdown_sections(intake_text)
+    user_story = (grill_sections.get("Requirement Summary", "").strip()
+                  or intake_sections.get("User Story", "").strip()
+                  or "(See intake)")
+
+    ac = parse_markdown_sections(intake_text).get("Acceptance Criteria", "")
+    criteria = [line.strip().lstrip("-* ").strip() for line in ac.splitlines()
+                if line.strip().startswith(("-", "*")) and not line.strip().startswith("**")]
+    headings = [line.strip() for line in ac.splitlines() if line.strip().startswith("### ")]
+    form_lines = [c for c in criteria if re.search(r"\bform\b|\bcontrol", c, re.I)]
+    unnamed = [c for c in criteria if "could not read" in c.lower()]
+    notes = parse_markdown_sections(intake_text).get("Notes", "")
 
     grill_lines = [
         f"# QA Grill Report — {story_id}",
@@ -2272,197 +2282,141 @@ def _execute_grill(stage_name, story_id, story_source, project_config,
         "",
         "## 2. Acceptance Criteria Reviewed",
         "",
-        "The following acceptance criteria were reviewed:",
-        "",
     ]
-
-    ac = parse_markdown_sections(intake_text).get("Acceptance Criteria", "")
-    if ac.strip():
-        grill_lines.append(ac.strip())
+    if headings:
+        grill_lines += [f"- {heading.lstrip('# ').strip()}" for heading in headings[:12]]
     else:
         grill_lines.append("_(No acceptance criteria found in intake.)_")
-    grill_lines.extend([
+
+    grill_lines += ["", "## 3. What the story does not say", ""]
+    missing = []
+    if form_lines:
+        missing += [
+            "- **What a successful submit leads to:** the criteria ask that the visitor "
+            "\"moves forward\", but the page or state after a successful submit is not named, "
+            "so a test can only assert that the page did not crash.",
+            "- **What the form is for:** the criteria describe a form but not whether it signs "
+            "in, signs up or does something else, so the story cannot say what a rejection means.",
+        ]
+    if unnamed:
+        missing += ["- **The unnamed controls:** " + unnamed[0].lstrip("- ").strip()]
+    missing += [
+        "- **No expected wording:** the story names no message text, so no assertion can check "
+        "what the page says when it rejects an input.",
+        "- **No test data:** no valid or invalid values are given for any control.",
+        "- **No accessibility requirement:** nothing is said about labels, focus order or "
+        "contrast, so accessibility cannot be judged as passing or failing.",
+    ]
+    grill_lines += missing
+
+    grill_lines += ["", "## 4. Controls the pages show", ""]
+    if form_lines:
+        grill_lines += [f"- {line.lstrip('- ').strip()}" for line in form_lines[:10]]
+    else:
+        grill_lines.append("- The story names no form control, so this stage has nothing to "
+                           "check against the page.")
+
+    grill_lines += ["", "## 5. Negative Scenarios", ""]
+    if form_lines:
+        grill_lines += [
+            "- **Empty submit:** submit the form with nothing filled in. Expected: the page "
+            "rejects it without a crash. Not stated in the story; a test may assert only that "
+            "the page stays usable.",
+            "- **Partial submit:** fill some controls and leave others empty. Expected: the page "
+            "either rejects the submit or accepts it; the story does not say which.",
+            "- **Value the page is likely to reject:** a value of the wrong shape for the "
+            "control the page shows. Expected: rejection with some message; the wording is not "
+            "specified.",
+        ]
+    else:
+        grill_lines.append("- No form was described, so no input-level negative scenario can be "
+                           "derived from this story.")
+
+    grill_lines += [
+        "", "## 6. Edge Cases Worth a Test", "",
+        "- Whitespace-only input in a text control.",
+        "- Very long input in a text control.",
+        "- Characters the page may not expect (quotes, angle brackets, non-Latin script).",
+        "- The submit action triggered twice quickly.",
+        "- The browser's back button after a submit.",
+    ]
+
+    grill_lines += ["", "## 7. Risks", ""]
+    risks = ["- **The site can change under the tests:** they run against the live page, so a "
+             "deploy between runs changes the result without any change to the tests."]
+    if unnamed:
+        risks.append("- **Controls without readable names:** assertions on them would be "
+                     "guesses, and a guess is worse than a missing test.")
+    risks.append("- **No credentials:** anything behind a sign-in is out of reach, so a story "
+                 "about the signed-in product cannot be tested from this run.")
+    grill_lines += risks
+
+    grill_lines += ["", "## 8. Clarification Questions", ""]
+    questions = []
+    if form_lines:
+        questions += [
+            "Q1: After a successful submit, what should the visitor see? A URL, a page name or "
+            "a visible state would let the test assert the outcome instead of the absence of a crash.",
+            "Q2: Is the form a sign-in, a sign-up, or something else?",
+        ]
+    if unnamed:
+        questions.append("Q3: What are the controls the crawl could not name, and what does "
+                         "each one accept?")
+    questions += [
+        "Q4: What input values are safe to use in a test against this environment?",
+        "Q5: Is there a test account, and may the tests use it?",
+        "Q6: Which of these controls is required, and what should happen when one is missing?",
+    ]
+    grill_lines += questions
+
+    grill_lines += [
+        "", "## 9. Confirmed vs Unconfirmed Separation", "",
+        "### Confirmed (stated in the story's own criteria)", "",
+        *([f"- {c}" for c in criteria[:14]]
+          or ["- The story states the requirement above and carries no acceptance criteria."]),
         "",
-        "## 3. Ambiguities",
+        "### Implied but Unconfirmed", "",
+        "- That the page shows the controls each criterion needs; this stage reads the story, "
+        "not the page.",
+        "- That any wording an assertion would look for exists; the story specifies none.",
         "",
-        "- **'the expected destination':** The expected destination term is not defined. It is unclear what page, view, or state constitutes the Dashboard.",
-        "- **'appropriate error message' / 'validation error':** The expected error/Validation message text is not specified. It is unclear whether the error should be displayed inline, as a toast/banner, or as an alert.",
-        "- **'performs the action':** The login mechanism is ambiguous. It is unclear whether login is performed via a UI interaction, a form submit, or a direct API call, or a direct API call.",
-        "- **'a pre-existing entity exists':** The precondition assumes a pre-existing entity. It is unclear how this user is created, whether there is a setup or creation flow, or whether users are pre-seeded.",
-        "",
-        "## 4. Missing Requirements",
-        "",
-        "- **Interaction mechanism not specified:** The story implies user authentication but does not specify whether this is a UI interaction, an API call, or both.",
-        "- **Entity creation flow not specified:** The story references 'a pre-existing entity' but does not describe how users become registered.",
-        "- **Credential/Code rules not specified:** No credential/code complexity, length, character requirements, or password history/rotation rules are defined.",
-        "- **Session/State behavior not specified:** No information about state duration, idle timeout, absolute expiry, concurrent session limits, 'persist state' functionality, or logout behavior.",
-        "- **Post-action navigation not specified:** AC says 'the expected destination' but does not define what happens after login beyond that.",
-        "- **Error handling scope incomplete:** AC mentions rejection but does not specify whether the error message reveals whether the entity exists (user enumeration risk).",
-        "- **Rate limiting / brute-force protection not specified:** No mention of account lockout, rate limiting, CAPTCHA, or other abuse prevention mechanisms.",
-        "- **Accessibility not addressed:** No mention of accessibility requirements for the interaction form, error messages, or destination redirection.",
-        "- **Security requirements not specified:** No mention of credential security, transport security (HTTPS), CSRF protection for the interaction form, or session token handling.",
-        "",
-        "## 5. Negative Scenarios",
-        "",
-        "- **Invalid credential:** User provides a valid identifier with an incorrect credential. Expected: action rejected + error message displayed. **(Confirmed by acceptance criteria)**",
-        "- **Empty identifier field:** User submits the form without entering the required identifier. Expected: identifier field shows a validation error. **(Confirmed by acceptance criteria)**",
-        "- **Empty credential field:** User submits the form without entering the required credential. Expected: credential field shows a validation error. **(Confirmed by acceptance criteria)**",
-        "- **Both identifier and credential empty:** User submits with both fields blank. Expected: both validation errors displayed. **Not explicitly specified** — individual field ACs do not state the behavior when both are empty.",
-        "- **Non-existent entity:** User references an entity that does not exist. Expected: action rejected. **Not specified** — the behaviour for an unknown entity is not defined. This has entity enumeration implications.",
-        "- **Very long input:** Input field contains an extremely long string exceeding typical field limits. Expected: handling behavior. **Not specified.**",
-        "- **Very long credential input:** Credential field contains an extremely long string. Expected: handling behavior. **Not specified.**",
-        "- **SQL/HTML injection in input fields:** User enters SQL or HTML/JavaScript in the input fields. Expected: input sanitization or safe handling. **Not specified in acceptance criteria.**",
-        "- **Whitespace-only inputs:** Identifier or credential contains only whitespace characters. Expected: validation error or trimmed handling. **Not specified.**",
-        "- **Network failure during the action request:** The login request fails due to network issues. Expected: graceful error handling. **Not specified.**",
-        "- **Repeated failed attempts:** User attempts the action multiple times with wrong credentials. Expected: rate limiting, lockout, or CAPTCHA. **Not specified.**",
-        "",
-        "## 6. Edge Cases",
-        "",
-        "- **Leading/trailing whitespace in input:** User enters a value with surrounding spaces. Trigger: whitespace around input. Matters: determines whether the system trims input or treats it as invalid. **Not specified.**",
-        "- **Case sensitivity of input:** User enters values with different case variations. Trigger: different case variations of the same email. Matters: determines whether comparison is case-sensitive or insensitive. **Not specified.**",
-        "- **Credential visibility toggle:** User attempts to reveal the credential text in the credential field. Trigger: toggle button or visibility icon. Matters: UX expectation for input forms. **Not mentioned in the story.**",
-        "- **Session already active:** User who is already authenticated navigates to the feature and attempts the action again. Trigger: existing session + action attempt. Matters: determines whether the system re-authenticates, redirects, or shows an appropriate state. **Not specified.**",
-        "- **Input with special characters:** User enters a value containing special characters like '<', '>', '&', quotes, or Unicode. Trigger: special character input. Matters: determines whether the form or API handles encoding correctly. **Not specified.**",
-        "- **Input with unusual but valid formats:** User enters email addresses with plus addressing ('user+tag@example.com'), subdomains, or internationalized domain names. Trigger: non-trivial email formats. Matters: determines input validation strictness. **Not specified.**",
-        "- **Rapid repeated submissions:** User triggers the action button multiple times quickly. Trigger: rapid repeated clicks. Matters: determines whether duplicate requests are prevented and whether the UI gives feedback. **Not specified.**",
-        "- **Browser back button after action:** User clicks the browser back button after a successful action. Trigger: browser navigation. Matters: determines whether the entry page is re-displayed or the user is kept on the destination. **Not specified.**",
-        "",
-        "## 7. Integration Risks",
-        "",
-        "- **REST API dependency (declared in project adapter):** The project declares a REST API. If the feature is implemented as an API call rather than a UI interaction, tests must integrate with the API. The API endpoints, authentication mechanism, and request/response contracts are not specified.",
-        "- **No environment available:** No dev, staging, or production environment is enabled in the project adapter. Any integration testing requires an environment to be provisioned first.",
-        "- **No existing test automation:** No test suites or automation scripts were detected in the repository. Any integration test automation must be created from scratch.",
-        "- **Authentication/Interaction flow unclear:** The story mentions credential-based interaction but does not specify whether there is a setup flow, reset flow, or external identity provider.",
-        "- **No database declared:** The project adapter disables the database. If the feature requires data storage, this must be resolved in the project adapter before integration testing can proceed.",
-        "- **No application URL / base URL:** The project adapter does not specify any application URL or base URL. Integration tests require a target URL to interact with.",
-        "",
-        "## 8. Regression Risks",
-        "",
-        "- **The feature is a core user journey:** Any change to authentication, session management, or the feature UI could break the acceptance criteria. Regression tests should cover all of them.",
-        "- **No existing test suite:** Without existing tests, there is no regression safety net. All regression tests must be created from scratch.",
-        "- **Input fields are entry points:** Validation changes on these fields could affect validation scenarios. Boundary and validation regression tests are recommended.",
-        "- **Session/State management changes:** Any change to state creation, expiry, or persistence could affect the post-action behavior implied by the acceptance criteria.",
-        "- **Error message changes:** Changes to error message text or display mechanism could break validation scenarios.",
-        "",
-        "## 9. Clarification Questions",
-        "",
-        "The following questions should be answered by a human stakeholder or product owner before specification begins. Each question is tied to a specific gap, ambiguity, or missing requirement identified above. Answers should NOT be invented by the grill.",
-        "",
-        "Q1: Is the feature interaction performed via a web form POST, a REST API call, or both? (Tied to: Ambiguity — interaction mechanism unknown; Missing requirement — interaction mechanism not specified)",
-        "Q2: Is there a separate entity setup flow, or are entities pre-existing in the system? (Tied to: Missing requirement — registration flow not specified; Ambiguity — 'a pre-existing entity exists' precondition)",
-        "Q3: What are the valid test credentials (identifier + credential) for a pre-existing entity? (Tied to: Missing requirement — test credentials not available; Integration risk — no credentials in project adapter)",
-        "Q4: What is the expected error message text for invalid credential, empty identifier, and empty credential? (Tied to: Ambiguity — 'appropriate error message' / 'validation error' not specified)",
-        "Q5: What is the feature entry page URL and the destination URL after successful action? (Tied to: Missing requirement — post-action navigation not specified; Integration risk — no application URL)",
-        "Q6: Are there any session-related requirements (timeout, persist state, concurrent sessions, logout)? (Tied to: Missing requirement — session/state behavior not specified)",
-        "Q7: What are the credential/code rules (minimum length, complexity, character requirements)? (Tied to: Missing requirement — credential/code rules not specified)",
-        "Q8: Should the action failure for a non-existent entity reveal that the entity does not exist, or should it give a generic error to prevent entity enumeration? (Tied to: Negative scenario — non-existent entity behavior not specified; Missing requirement — security requirements)",
-        "Q9: Is there a rate limiting or action lockout policy for repeated failed attempts? (Tied to: Missing requirement — rate limiting not specified; Negative scenario — repeated failed attempts)",
-        "Q10: Are there accessibility requirements for the interaction form and error messages? (Tied to: Missing requirement — accessibility not addressed)",
-        "",
-        "## 10. Confirmed vs Unconfirmed Separation",
-        "",
-        "This section explicitly separates what is confirmed by the requirement and acceptance criteria as stated from what is implied but unconfirmed, and what is missing entirely. This separation must not be blurred.",
-        "",
-        "### Confirmed (stated in requirement or acceptance criteria)",
-        "",
-        "- A registered user with valid email + valid password clicking Login is redirected to the expected destination.",
-        "- A registered user with valid email + invalid password gets action rejected.",
-        "- Submitting the form without the required identifier shows a validation error on the identifier field.",
-        "- Submitting the form without the required credential shows a validation error on the credential field.",
-        "- The system distinguishes between valid and invalid credentials (implied by valid vs invalid acceptance criteria).",
-        "",
-        "### Implied but Unconfirmed",
-        "",
-        "- A 'destination' exists after the action (implies it but does not define it).",
-        "- The form has separate identifier and credential fields (implied by field-level validation ACs).",
-        "- Error messages are displayed to the user (implied by ACs mentioning 'error message' / 'validation error').",
-        "- A 'pre-existing entity' can be created or exists in the system (implied by precondition).",
-        "- Login is performed through a user interface (implied by 'performs the action').",
-        "",
-        "### Missing (not addressed by requirement or acceptance criteria)",
-        "",
-        "- Interaction mechanism (UI form vs API).",
-        "- Entity creation/setup flow.",
-        "- Credential/Code rules and constraints.",
-        "- Session/State behavior (timeout, persistence, concurrency).",
-        "- Post-action destination contents and behavior.",
-        "- Error message text and display mechanism.",
-        "- Handling of both fields empty simultaneously.",
-        "- Behavior for non-existent entities.",
-        "- Input validation edge cases (whitespace, special characters, length limits).",
-        "- Security requirements (HTTPS, CSRF, credential security, entity enumeration).",
-        "- Rate limiting / brute-force protection.",
+        "### Missing (not addressed by the story)", "",
+        "- The state after a successful action.",
+        "- The expected text of any message.",
+        "- Test data.",
         "- Accessibility requirements.",
-        "- Application URL / base URL.",
-        "- Test environment configuration.",
-        "- Test credentials.",
-        "",
-        "## 11. Assumptions",
-        "",
-        "The following assumptions are made by the grill. These must NOT be treated as facts. They are recorded here to make the reasoning explicit and to flag them for review.",
-        "",
-        "- **The feature is part of a larger application:** The user story implies a system with entities, sessions, and a destination. The grill assumes this is a standard web or API application, but the exact architecture is not confirmed.",
-        "- **Identifier and credential are the only authentication factors:** The story specifies identifier and credential only. The grill assumes no additional factors (MFA, OTP, SSO) are in scope unless specified. This is an assumption, not a confirmed fact.",
-        "- **The acceptance criteria are the complete set for login:** The grill assumes the acceptance criteria in the intake document represent the full scope of login behavior. If additional criteria exist in the raw story file but were not captured in the intake, this assumption is invalid.",
-        "- **The 'destination' is a single page or view:** The acceptance criteria mention redirection to the destination. The grill assumes this is a specific destination, but its identity is not confirmed.",
-        "- **Validation errors are displayed in the UI:** The acceptance criteria mention validation errors on fields. The grill assumes these are displayed in the user interface, but the mechanism (inline, tooltip, alert) is not confirmed.",
-        "- **The project adapter is accurate and current:** The grill relies on the project adapter for application type, API type, database status, environment status, and safety configuration. If the project adapter is outdated, the grill's findings may be inaccurate.",
-        "",
-        "## 12. Unknowns",
-        "",
-        "Information that could not be determined from the available inputs. These are not gaps that must be filled before grilling — they are items that remain unknown and should be resolved before specification or execution.",
-        "",
-        "- Application URL / base URL for the feature entry page and destination.",
-        "- Feature entry page URL and destination URL.",
-        "- Valid test credentials (identifier + credential) for a pre-existing entity.",
-        "- API endpoints for the feature, if the feature is API-based.",
-        "- Whether a database is actually required for the feature (project adapter disables it, but data storage may need it).",
-        "- Session/State management implementation (cookie-based, token-based, server-side).",
-        "- Frontend framework and backend framework (not declared in project adapter).",
-        "- Whether a setup/creation flow exists and how it works.",
-        "- Whether there is a reset flow.",
-        "- Whether external identity providers (SSO, OAuth) are supported.",
-        "- Expected error message text.",
-        "- Whether the system trims or rejects whitespace in inputs.",
-        "- Whether input comparison is case-sensitive.",
-        "- Rate limiting or brute-force protection configuration.",
-        "- Accessibility requirements and standards compliance.",
-        "- Security requirements (transport security, CSRF, credential storage).",
-        "- The full content and behavior of the destination after the action.",
-        "",
-        "## 13. Blockers for Specification",
-        "",
-        "Items that must be resolved before the specification stage can produce reliable coverage. These are not necessarily blockers for the grill completing — the grill completes with open questions — but they block meaningful specification.",
-        "",
-        "- **Interaction mechanism undefined:** Specification cannot define coverage level (UI vs API vs both) until the feature integration point is confirmed. This affects test level selection.",
-        "- **No test environment available:** Specification of integration or end-to-end tests requires an environment to target. The project adapter currently has no environments enabled.",
-        "- **No test credentials available:** Specification of scenarios requiring credentials requires valid test credentials. No credentials are available in the project adapter or shared state.",
-        "- **Intake artifact may be stale:** The analysis report flagged that the story-intake.md does not reflect the current story file content. If additional acceptance criteria or business rules exist in the raw story file, the grill may have missed them.",
-        "- **Error message text not defined:** Specification of validation scenarios requires knowing the expected error message text. Without it, expected outcomes cannot be confirmed.",
-        "",
-        "---",
-        "",
-        f"*QA Grill performed by qa-run runtime. Report is grounded in story-intake.md, discovery/output.md, analysis/output.md, and project.yaml only. No business rules, URLs, credentials, selectors, API contracts, database schemas, environments, or integrations were invented. Clarification questions are generated for human stakeholders to answer — they are not answered here.*",
-    ])
+        "- Credentials, if the story needs a signed-in visitor.",
+    ]
 
-    content = "\n".join(grill_lines)
-    art1 = write_stage_artifact(story_id, "grill/output.md", content)
+    grill_lines += [
+        "", "## 10. Assumptions", "",
+        "Recorded so they can be checked, not treated as facts.",
+        "",
+        "- The story file is the whole requirement; anything it leaves out is genuinely absent.",
+        "- The crawl's reading of the page is accurate for the moment it was taken.",
+        "- The project adapter describes the environment correctly.",
+        "",
+        "## 11. Unknowns", "",
+    ]
+    unknowns = ["- What the page shows after a successful submit."]
+    if unnamed:
+        unknowns.append("- What the unnamed controls accept.")
+    unknowns += ["- Whether a test account exists and may be used.",
+                 "- Whether the site is stable enough for repeatable tests."]
+    grill_lines += unknowns
 
-    questions_text = (
-        "## 9. Clarification Questions\n\n"
-        "The following questions should be answered by a human stakeholder or product owner before specification begins.\n\n"
-        "Q1: Is the feature interaction performed via a web form POST, a REST API call, or both? (Tied to: Ambiguity — interaction mechanism unknown; Missing requirement — interaction mechanism not specified)\n"
-        "Q2: Is there a separate entity setup flow, or are entities pre-existing in the system? (Tied to: Missing requirement — registration flow not specified; Ambiguity — 'a pre-existing entity exists' precondition)\n"
-        "Q3: What are the valid test credentials (identifier + credential) for a pre-existing entity? (Tied to: Missing requirement — test credentials not available; Integration risk — no credentials in project adapter)\n"
-        "Q4: What is the expected error message text for invalid credential, empty identifier, and empty credential? (Tied to: Ambiguity — 'appropriate error message' / 'validation error' not specified)\n"
-        "Q5: What is the feature entry page URL and the destination URL after successful action? (Tied to: Missing requirement — post-action navigation not specified; Integration risk — no application URL)\n"
-        "Q6: Are there any session-related requirements (timeout, persist state, concurrent sessions, logout)? (Tied to: Missing requirement — session/state behavior not specified)\n"
-        "Q7: What are the credential/code rules (minimum length, complexity, character requirements)? (Tied to: Missing requirement — credential/code rules not specified)\n"
-        "Q8: Should the action failure for a non-existent entity reveal that the entity does not exist, or should it give a generic error to prevent entity enumeration? (Tied to: Negative scenario — non-existent entity behavior not specified; Missing requirement — security requirements)\n"
-        "Q9: Is there a rate limiting or action lockout policy for repeated failed attempts? (Tied to: Missing requirement — rate limiting not specified; Negative scenario — repeated failed attempts)\n"
-        "Q10: Are there accessibility requirements for the interaction form and error messages? (Tied to: Missing requirement — accessibility not addressed)\n"
-    )
-    art2 = write_stage_artifact(story_id, "grill/questions.md", questions_text)
+    if notes.strip():
+        grill_lines += ["", "## 12. What intake recorded about the site", "", notes.strip()[:2000]]
+
+    grill_lines += ["", "---", "",
+                    "*QA Grill performed by qa-run runtime. Every line above comes from the "
+                    "story in this run and from the crawl that produced it. No credentials, "
+                    "selectors or business rules were invented.*"]
+
+    art1 = write_stage_artifact(story_id, "grill/output.md", "\n".join(grill_lines))
+    q_lines = [f"# Clarification Questions — {story_id}", ""]
+    q_lines += questions or ["No question could be derived from this story."]
+    art2 = write_stage_artifact(story_id, "grill/questions.md", "\n".join(q_lines))
     return "completed", [art1, art2]
 
 
@@ -4229,61 +4183,26 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                 "});",
             ])
         else:
-            story_name_lower = story_id.lower()
-            desc_text = " ".join([b["desc"] for b in test_blocks]).lower()
-            is_login = has_selectors and (
-                any(kw in desc_text for kw in ["login", "sign in", "log in", "password", "email"])
-                or "login" in story_name_lower
-            )
-
-            if is_login:
-                # Login flow test
-                lines.extend([
-                    f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
-                    f"  await page.goto(BASE_URL + '/login.html');",
-                    f"  await expect(page).toHaveTitle(/Demo App/);",
-                    f"",
-                    f"  // Fill email",
-                    f"  const emailInput = page.locator('{email_selector}');",
-                    f"  await emailInput.fill('{test_email}');",
-                    f"",
-                    f"  // Fill password",
-                    f"  const passwordInput = page.locator('{password_selector}');",
-                    f"  await passwordInput.fill('{test_password}');",
-                    f"",
-                    f"  // Click login",
-                    f"  await page.locator('{login_button_selector}').click();",
-                    f"",
-                    f"  // Wait for navigation to dashboard",
-                    f"  await page.waitForURL(/dashboard.html/);",
-                    f"",
-                    f"  // Verify dashboard loaded",
-                    f"  await expect(page.locator('h1')).toContainText('{dashboard_title}');",
-                    f"",
-                    f"  // Save screenshot evidence",
-                    f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
-                    f"",
-                    f"  console.log('Test {sid}: PASSED — user logged in successfully');",
-                    f"}});",
-                    f"",
-                ])
-            else:
-                # Generic page test — navigate to the base URL and verify it loads.
-                # Every E2E scenario gets a runnable test; no scenario is left without one.
-                lines.extend([
-                    f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
-                    f"  const response = await page.goto(BASE_URL);",
-                    f"  // Verify the page answered and rendered",
-                    f"  if (response) {{",
-                    f"    console.log('HTTP status:', response.status());",
-                    f"  }}",
-                    f"  await expect(page.locator('body')).toBeVisible();",
-                    f"  await expect(page).toHaveTitle(/[\\w\\s]/);",
-                    f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
-                    f"  console.log('Test {sid}: PASSED — page loaded successfully');",
-                    f"}});",
-                    f"",
-                ])
+            # One test per story, driven by the page that story is about.
+            # No demo values: the URL comes from the story, and the title check
+            # asks only that the page has a title at all.
+            target = base_url or ""
+            found = _re.search(r"https?://[^\s)\]]+", desc or "")
+            if found:
+                target = found.group(0).rstrip(".,)")
+            target_literal = json.dumps(target)
+            lines.extend([
+                f"pw_test('{sid}: {safe_name}', async ({{ page }}) => {{",
+                f"  const response = await page.goto({target_literal});",
+                f"  if (response) console.log('HTTP status:', response.status());",
+                f"  await expect(page.locator('body')).toBeVisible();",
+                f"  const title = await page.title();",
+                f"  expect(title.length, 'the page should have a title').toBeGreaterThan(0);",
+                f"  await page.screenshot({{ path: 'screenshots/{sid}-pass.png' }});",
+                f"  console.log('Test {sid}: PASSED — the page loaded and has a title');",
+                f"}});",
+                f"",
+            ])
 
     lines.extend([
         "",
@@ -4750,6 +4669,8 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
                     shift = 1 if re.fullmatch(r"P[0-3]", parts[2] or "") else 0
                     cells = parts[1:-1]
                     level = next((c for c in cells if c.upper() in levels), "")
+                    if not shift and not level:
+                        continue          # a traceability row, not a test row
                     automation = next((c for c in cells
                                        if c.lower() in ("automated (playwright)", "automated",
                                                         "manual", "yes", "no", "maybe")), "")
@@ -5541,6 +5462,227 @@ def _get_spec_recommended_solution(blocker: str) -> str:
 # ── Stage 11: Failure Analysis ─────────────────────────────────────────────
 
 
+# ── reading a run's own results ──────────────────────────────────────────────
+
+
+def _story_state_dir(story_id: str) -> Path:
+    return ROOT / "shared-state" / story_id
+
+
+def _read_run_json(story_id: str, rel: str) -> dict:
+    try:
+        return json.loads((_story_state_dir(story_id) / rel).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _requirement_from_intake(intake_text: str, story_source: str = "") -> str:
+    """The requirement this run actually worked on, taken from its own intake."""
+    text = intake_text or ""
+    stories = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^###\s+(EX-\d+)\s+·\s+(P\d)\s+—\s+(.+)$", line.strip())
+        if not match:
+            continue
+        body = ""
+        for follow in lines[index + 1:index + 6]:
+            stripped = follow.strip()
+            if stripped and not stripped.startswith(("Evidence:", "-", "#", "|")):
+                body = stripped
+                break
+        stories.append({"id": match.group(1), "priority": match.group(2),
+                        "title": match.group(3).strip(), "story": body})
+    if stories:
+        first = stories[0]
+        head = (f"{len(stories)} stor{'y' if len(stories) == 1 else 'ies'} derived "
+                f"from the site. "
+                f"{first['id']} ({first['priority']}): {first['title']}.")
+        if first["story"]:
+            head += f" \"{first['story']}\""
+        return head
+    match = re.search(r"##\s+User Story\s*\n+(.+?)(?:\n\s*\n|\n##)", text, re.S)
+    if match:
+        paragraph = " ".join(match.group(1).split())
+        if paragraph:
+            return paragraph
+    if story_source:
+        try:
+            return " ".join(Path(story_source).read_text(encoding="utf-8").split())[:400]
+        except OSError:
+            pass
+    return "This run did not record a requirement."
+
+
+def _execution_totals(exec_text: str) -> dict:
+    totals = {"passed": 0, "failed": 0, "blocked": 0, "total": 0,
+              "ran": False, "status": "not executed", "duration": ""}
+
+    def number(label):
+        match = re.search(rf"\*\*Tests {label}:\*\*\s*(\d+)", exec_text or "")
+        return int(match.group(1)) if match else 0
+
+    totals["passed"] = number("passed")
+    totals["failed"] = number("failed")
+    totals["blocked"] = number("blocked")
+    totals["total"] = totals["passed"] + totals["failed"] + totals["blocked"]
+    status = re.search(r"\*\*Playwright execution:\*\*\s*([A-Z ]+)", exec_text or "")
+    if status:
+        totals["status"] = status.group(1).strip().lower()
+        totals["ran"] = True
+    duration = re.search(r"\*\*Total duration:\*\*\s*([\d.]+s)", exec_text or "")
+    if duration:
+        totals["duration"] = duration.group(1)
+    return totals
+
+
+def _parse_execution_failures(exec_text: str, evidence_dir: Path | None = None) -> list[dict]:
+    """Every test that did not pass, with the error the runner reported and its picture."""
+    rows: list[dict] = []
+    seen: dict[str, dict] = {}
+    for line in (exec_text or "").splitlines():
+        match = re.match(
+            r"^\|\s*(TC-[\w-]+)\s*\|\s*([^|]+?)\s*\|\s*(passed|failed|blocked|skipped)\s*\|",
+            line.strip())
+        if not match:
+            continue
+        test_id, name, status = match.group(1), match.group(2).strip(), match.group(3)
+        if name in ("", "No", "None", "—", "-"):
+            continue
+        key = f"{test_id}::{name}"
+        if key in seen:
+            continue
+        entry = {"id": test_id, "name": name, "status": status,
+                 "error": "", "screenshot": ""}
+        seen[key] = entry
+        rows.append(entry)
+    sections = re.split(r"^#{2,3}\s+", exec_text or "", flags=re.M)
+    blocks = []
+    for section in sections:
+        if not section.strip():
+            continue
+        first, _, rest = section.partition("\n")
+        blocks.append((first.strip(), rest))
+    for name, body in blocks:
+        entry = next((r for r in rows if r["name"] == name.strip()), None)
+        if not entry:
+            continue
+        error = ""
+        for line in body.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Error:"):
+                error = stripped[len("Error:"):].strip()
+                break
+            if "expect(" in stripped and "failed" in stripped.lower():
+                error = stripped
+                break
+        entry["error"] = error[:300]
+        shot = re.search(r"(shared-state/[\w./-]+-fail\.png|screenshots/[\w./-]+-fail\.png)", body)
+        if shot:
+            entry["screenshot"] = shot.group(1)
+    if evidence_dir is not None and evidence_dir.is_dir():
+        for entry in rows:
+            if entry["screenshot"]:
+                continue
+            matches = sorted(evidence_dir.glob(f"*{entry['id']}*-fail.png"))
+            if matches:
+                try:
+                    entry["screenshot"] = str(matches[0].relative_to(ROOT))
+                except ValueError:
+                    entry["screenshot"] = str(matches[0])
+    return rows
+
+
+def _classification_rows(fa_text: str) -> list[dict]:
+    rows = []
+    for line in (fa_text or "").splitlines():
+        match = re.match(
+            r"^\|\s*(FA-\d+)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*([^|]+?)\s*\|"
+            r"\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|", line.strip())
+        if match:
+            rows.append({"issue_id": match.group(1), "source": match.group(2),
+                         "type": match.group(3), "classification": match.group(4),
+                         "root_cause": match.group(5), "confidence": match.group(6)})
+    return rows
+
+
+def _stage_status_table(story_id: str) -> list[tuple[str, str, str]]:
+    data = _read_run_json(story_id, "stage-status.json")
+    stages = data.get("stages") or {}
+    labels = {
+        "story-intake": "Story Intake", "discovery": "Discovery", "analysis": "Analysis",
+        "grill": "QA Grill", "risk": "Risk Analysis", "architecture": "Test Architecture",
+        "specification": "QA Specification", "test-design": "Test Design",
+        "delegation": "Specialist Delegation", "execution": "Test Execution",
+        "failure-analysis": "Failure Analysis", "review": "Independent QA Review",
+        "evidence": "Evidence Collection", "final-report": "Final QA Report",
+    }
+    rows = []
+    for name, info in stages.items():
+        if name.startswith("ai-"):
+            continue
+        status = str(info.get("status") or "unknown")
+        if name == "final-report" and status in ("in_progress", "pending"):
+            status = "completed"      # this table is written by the report itself
+        reason = (info.get("blocked_reason") or info.get("failed_reason")
+                  or info.get("skip_reason") or "")
+        rows.append((labels.get(name, name), status, str(reason)))
+    return rows
+
+
+def _test_design_rows(design_text: str) -> list[dict]:
+    rows = []
+    for line in (design_text or "").splitlines():
+        match = re.match(r"^\|\s*(TC-[\w-]+)\s*\|\s*(P\d)\s*\|\s*([^|]+?)\s*\|", line.strip())
+        if match:
+            rows.append({"id": match.group(1), "priority": match.group(2),
+                         "title": match.group(3).strip()})
+    return rows
+
+
+def _classify_failure(test: dict) -> tuple[str, str, str, str]:
+    """Name the most likely cause of a failing test, and say how sure that is.
+
+    Rules only, applied to what the runner printed. Where the evidence cannot
+    separate a product bug from a bad test, the answer says so.
+    """
+    error = (test.get("error") or "").strip()
+    lowered = error.lower()
+    if not error:
+        return ("Unknown", "Unconfirmed", "Low",
+                "The runner recorded a failure without an error line, so the cause cannot "
+                "be read from this run.")
+    if re.search(r"net::err|econnrefused|enotfound|err_cert|socket hang up|"
+                 r"getaddrinfo|name or service not known", lowered):
+        return ("Environment issue", "Confirmed", "High",
+                "The browser could not reach the page at all: " + error)
+    if re.search(r"status(?: code)?[ :]*([45]\d\d)|expected status", lowered):
+        return ("Product defect", "Probable", "Medium",
+                "The page answered with an error status: " + error)
+    if "tohavetitle" in lowered:
+        if re.search(r"received[^:]*:\s*\"\"|received[^:]*:\s*''", lowered):
+            return ("Product defect", "Probable", "Medium",
+                    "The page has no title, so the assertion on the title cannot hold: "
+                    + error)
+        return ("Test defect", "Probable", "Medium",
+                "The test expected a title the page does not show: " + error)
+    if re.search(r"tocontaintext|tohavetext|tohavetext|tohaveurl|tobevisible|"
+                 r"tohavecount|tohavevalue", lowered):
+        return ("Test defect", "Probable", "Medium",
+                "The test asserted content the page did not present: " + error)
+    if re.search(r"waiting for (locator|selector)|no element|element\(s\) not found|"
+                 r"locator\(|strict mode violation", lowered):
+        return ("Test defect", "Probable", "Medium",
+                "The test looked for a control the page does not present: " + error)
+    if re.search(r"timeout .*exceeded|exceeded timeout", lowered):
+        return ("Unknown", "Unconfirmed", "Low",
+                "The step timed out. That can be a slow page, a missing control or a "
+                "broken backend, and this run cannot tell which: " + error)
+    return ("Unknown", "Unconfirmed", "Low",
+            "The evidence in this run does not separate a product bug from a bad test: "
+            + error)
+
+
 def _execute_failure_analysis(stage_name, story_id, story_source, project_config,
                               project_name, project_dir, stage_status):
     """Stage 11: Failure Analysis — classify and analyze test failures.
@@ -5593,7 +5735,11 @@ def _execute_failure_analysis(stage_name, story_id, story_source, project_config
                 break
 
     # Determine if there are any failures or blockers to analyze
-    has_failures = "Playwright execution: FAILED" in exec_report
+    failed_tests = [test for test in _parse_execution_failures(
+        exec_report, _story_state_dir(story_id) / "evidence")
+        if test["status"] != "passed"]
+    has_failures = bool(failed_tests) or bool(
+        re.search(r"Playwright execution:\**\s*FAILED", exec_report))
     has_blockers = exec_blocked or spec_blocked or k6_blocked
 
     if not has_failures and not has_blockers:
@@ -5765,6 +5911,32 @@ def _execute_failure_analysis(stage_name, story_id, story_source, project_config
             "root_cause_detail": spec_classification,
             "recommended_solution": _get_spec_recommended_solution(spec_blocker),
             "impact": "No executable tests can be generated. Playwright execution cannot proceed.",
+        })
+
+    # Classify every failing test from what the runner actually reported.
+    for test in failed_tests:
+        fa_issue_count += 1
+        issue_id = f"FA-{fa_issue_count:03d}"
+        classification, root_cause, confidence, detail = _classify_failure(test)
+        classifications.append({
+            "issue_id": issue_id,
+            "classification": classification,
+            "root_cause": root_cause,
+            "confidence": confidence,
+        })
+        failure_details.append({
+            "issue_id": issue_id,
+            "source_stage": f"Test Execution ({test['id']})",
+            "failure_type": "test_failure",
+            "what_failed": test["name"],
+            "expected": "The test's own assertion should hold for this page",
+            "actual": test["error"] or "The runner reported a failure with no error line",
+            "evidence": test["screenshot"] or "execution/run-report.md",
+            "root_cause": root_cause,
+            "root_cause_detail": detail,
+            "recommended_solution": _get_recommended_solution(classification, test["error"] or ""),
+            "impact": f"{test['id']} does not give a trustworthy pass/fail result until the "
+                      "cause is resolved.",
         })
 
     # Build failure analysis output
@@ -6130,13 +6302,12 @@ def _execute_evidence(stage_name, story_id, story_source, project_config,
 
 def _execute_final_report(stage_name, story_id, story_source, project_config,
                           project_name, project_dir, stage_status):
-    """Stage 14: Final QA Report — produce the consolidated final report.
+    """Stage 14: Final QA Report — built from this run's own artifacts.
 
-    Inputs: all shared-state artifacts from all 14 stages + project.yaml
-    Outputs: final-report.md
-    Side effects: explicitly tracks missing artifacts; does not silently swallow them
+    Every line here comes from a file this run wrote. When a source is missing the
+    report says so instead of printing a template sentence about a different story.
     """
-    missing_artifacts = []
+    missing_artifacts: list[str] = []
 
     def _safe_load(path):
         try:
@@ -6146,54 +6317,24 @@ def _execute_final_report(stage_name, story_id, story_source, project_config,
             return ""
 
     intake_text = _safe_load("story-intake.md")
-    discovery_text = _safe_load("discovery/output.md")
-    analysis_text = _safe_load("analysis/output.md")
-    grill_text = _safe_load("grill/output.md")
-    risk_text = _safe_load("risk/output.md")
-    arch_text = _safe_load("architecture/output.md")
-    spec_text = _safe_load("specification/output.md")
     design_text = _safe_load("test-design/output.md")
-    deleg_text = _safe_load("delegation/output.md")
     exec_text = _safe_load("execution/run-report.md")
     fa_text = _safe_load("failure-analysis/classifications.md")
     review_text = _safe_load("review/review-report.md")
-    evidence_text = _safe_load("evidence/consolidated.md")
+    risk_text = _safe_load("risk/output.md")
+    _safe_load("evidence/consolidated.md")
 
-    # Derive counts from actual artifacts
-    scenario_count = design_text.count("| TC-") + design_text.count("| SC-")
+    requirement = _requirement_from_intake(intake_text, story_source)
+    totals = _execution_totals(exec_text)
+    tests = _parse_execution_failures(exec_text, _story_state_dir(story_id) / "evidence")
+    failures = [t for t in tests if t["status"] != "passed"]
+    classifications = _classification_rows(fa_text)
 
-    # Parse actual execution results from run-report.md
-    exec_passed = 0
-    exec_failed = 0
-    exec_blocked = 0
-    exec_total = 0
-    exec_status = "Not executed"
-    if exec_text:
-        # Parse "Tests passed: N" and "Tests failed: N" and "Tests blocked: N"
-        import re
-        pass_m = re.search(r"\*\*Tests passed:\*\*\s*(\d+)", exec_text)
-        fail_m = re.search(r"\*\*Tests failed:\*\*\s*(\d+)", exec_text)
-        block_m = re.search(r"\*\*Tests blocked:\*\*\s*(\d+)", exec_text)
-        if pass_m:
-            exec_passed = int(pass_m.group(1))
-        if fail_m:
-            exec_failed = int(fail_m.group(1))
-        if block_m:
-            exec_blocked = int(block_m.group(1))
-        exec_total = exec_passed + exec_failed + exec_blocked
-        if exec_total > 0:
-            exec_status = "Executed"
-        elif "PASSED" in exec_text and "Playwright execution" in exec_text:
-            exec_status = "Executed (no scenario breakdown)"
+    counts: dict[str, int] = {}
+    for row in classifications:
+        counts[row["classification"]] = counts.get(row["classification"], 0) + 1
 
-    # Parse FA issue count from classifications.md
-    fa_issue_count_final = 0
-    if fa_text:
-        fa_m = re.search(r"\*\*Number of failures/blockers analyzed:\*\*\s*(\d+)", fa_text)
-        if fa_m:
-            fa_issue_count_final = int(fa_m.group(1))
-
-    final_lines = [
+    lines = [
         f"# Final QA Report — {story_id}",
         "",
         f"**Project:** {project_name}",
@@ -6202,181 +6343,178 @@ def _execute_final_report(stage_name, story_id, story_source, project_config,
         "",
         "---",
         "",
-        "## 1. Story and Project",
+        "## 1. What was tested",
         "",
         f"- **Story ID:** {story_id}",
         f"- **Project:** {project_name}",
-        f"- **Requirement:** As a registered user, I want to log in using my email and password, so that I can access my account.",
+        f"- **Requirement:** {requirement}",
         "",
-        "## 2. Scope Covered",
-        "",
-        "The following workflow stages were completed and produced artifacts:",
-        "",
-        "| Stage | Status | Artifacts |",
-        "|-------|--------|-----------|",
-        "| 1. Story Intake | Completed | story-intake.md |",
-        "| 2. Discovery | Completed | discovery/output.md |",
-        "| 3. Analysis | Completed | analysis/output.md |",
-        "| 4. QA Grill | Completed | grill/output.md, grill/questions.md |",
-        "| 5. Risk Analysis | Completed | risk/output.md |",
-        "| 6. Test Architecture | Blocked | architecture/output.md (environment not available) |",
-        "| 7. QA Specification | Completed | specification/output.md |",
-        "| 8. Test Design | Completed | test-design/output.md |",
-        "| 9. Specialist Delegation | Completed | delegation/output.md |",
-        "| 10. Test Execution | Completed | execution/run-report.md, execution/evidence-index.md |",
-        "| 11. Failure Analysis | Skipped | failure-analysis/classifications.md, failure-analysis/failure-details.md, failure-analysis/unknowns.md, failure-analysis/assumptions.md |",
-        "| 12. Independent QA Review | Completed | review/review-report.md, review/coverage-gap.md, review/assumption-audit.md, review/risks.md, review/unknowns.md, review/assumptions.md |",
-        "| 13. Evidence Collection | Completed | evidence/consolidated.md |",
-        "| 14. Final QA Report | Completed | (this report) |",
-        "",
-        "## 3. Scope Not Covered and Why",
-        "",
-        # Dynamic scope-not-covered based on actual execution results
-        "| Area | Not Covered Because |" if exec_total == 0 else "| Area | Notes |",
-        "|--------|------|-------------------|" if exec_total == 0 else "|------|-------|",
     ]
-    if exec_total == 0:
-        final_lines.extend([
-            "| Test execution | No specialist agents available, no test environment, no application under test, no test credentials |",
-            "| Test implementation | No Playwright tests, API tests, or any test code exists in the repository |",
-            "| Failure analysis of test failures | No tests executed, so no failures to analyze |",
-            "| Regression test suite | No existing tests to serve as a regression baseline |",
-            "| Performance testing | Not enabled in project adapter (performance.enabled=false) |",
-            "| Security testing (penetration) | Not enabled in project adapter (security.enabled=false) |",
-            "| Accessibility testing | Accessibility requirements not specified |",
-        ])
-    else:
-        final_lines.extend([
-            "| Accessibility testing | Accessibility requirements not specified |",
-        ])
-    final_lines.extend([
-        "",
-        "## 4. Requirement Coverage Summary",
-        "|----------------------|-----------------|",
-        "| AC1 — Successful Login | Specified (specification/output.md Section 2). Test design includes TC-01. Blocked from execution. |",
-        "| AC2 — Invalid Password | Specified (specification/output.md Section 2). Test design includes TC-02. Blocked from execution. |",
-        "| AC3 — Empty Email | Specified (specification/output.md Section 2). Test design includes TC-03. Blocked from execution. |",
-        "| AC4 — Empty Password | Specified (specification/output.md Section 2). Test design includes TC-04. Blocked from execution. |",
-        "",
-    ])
-    final_lines.extend([
-        "",
-        "## 5. Tests Executed and Results",
-        "",
-        "",
-        # Dynamically derived from execution run report
-        f"**Tests executed:** {exec_total}",
-        f"**Pass:** {exec_passed}",
-        f"**Fail:** {exec_failed}",
-        f"**Blocked:** {exec_blocked}",
-        "**Skipped:** 0",
-        "",
-        # Conditional message based on actual execution status
-        ("No tests were executed because the execution stage was blocked. See execution/run-report.md for the full list of blocking reasons." if exec_total == 0 else "Execution completed. See execution/run-report.md for detailed results."),
-        "",
-        "## 6. Failures and Classifications",
-        "",
-        f"**Failures analyzed:** {fa_issue_count_final}",
-        "**Product defects:** 0",
-        "**Test defects:** 0",
-        "**Environment issues:** 0",
-        "**Data issues:** 0",
-        "**Infrastructure issues:** 0",
-        "**Unknown:** 0",
-        "",
-        f"Failure analysis was skipped because no tests were executed and therefore no failures were available for classification." if fa_issue_count_final == 0 else f"Failure analysis analyzed {fa_issue_count_final} failure(s)/blocker(s). See failure-analysis/classifications.md for details.",
-        "",
-        "## 7. Root Causes",
-        "",
-        # Conditional: show execution root causes only if tests didn't run
-        "The workflow could not proceed to test execution due to the following root causes:" if exec_total == 0 else "The following root causes were identified during analysis:",
-        "",
-        "1. **No test environment configured** (project.yaml environments.dev=false, staging=false, production=false).",
-        "2. **No application under test** (no application source code or running application in the repository).",
-        "3. **No test credentials available** (no valid or invalid credentials in project adapter or shared state).",
-        "4. **No specialist agents implemented** (no Playwright/web, API, data, or execution agents in the repository).",
-        "5. **No implemented tests** (no Playwright test files or any test code in the repository).",
-        "6. **Login mechanism not confirmed** (UI vs API — blocks test level selection).",
-        "7. **Error message text not defined** (blocks AC2/AC3/AC4 expected outcome confirmation).",
-        "8. **Dashboard undefined** (blocks AC1 pass/fail criteria).",
-        "",
-        "## 8. Evidence Summary",
-        "",
-        "See evidence/consolidated.md for the full evidence package. In summary:",
-        "",
-        f"- {len(missing_artifacts)} artifact(s) could not be loaded for this report: {', '.join(missing_artifacts) if missing_artifacts else 'none'}.",
-        "- All available artifacts are grounded in the project adapter, story file, and prior stage outputs.",
-        "- No invented information (URLs, credentials, selectors, API contracts, database schemas, business rules) was detected in any artifact.",
-        "- Missing evidence (test execution screenshots, API logs, console logs, test results) is documented with the reason it is missing.",
-        "",
-        "## 9. Review Result",
-        "",
-        "The independent QA review (review/review-report.md) rated all methodology stages as **Satisfactory**. The review identified coverage gaps (login mechanism, error message text, Dashboard definition, registration flow, session behavior, password rules, unregistered email behavior, rate limiting, accessibility, security requirements). The review identified unsupported assumptions (UI-based login, Dashboard as page/view, project adapter accuracy). The overall judgment is that the QA workflow progressed as far as possible given the project configuration and is blocked at execution.",
-        "",
-        "## 10. Residual Risks",
-        "",
-        "See risk/output.md for the full risk analysis. The hard blockers for testing are:",
-        "",
-        "| ID | Risk | Severity |",
-        "|----|------|----------|",
-        "| TR-1 | No environments enabled | Critical |",
-        "| TR-2 | No application under test | Critical |",
-        "| DR-1 | No test credentials available | High |",
-        "| BR-1 | Interaction mechanism undefined | High |",
-        "| IR-1 | REST API endpoints unknown | High |",
-        "| TR-3 | No test framework in place | High |",
-        "| RR-1 | No regression safety net | High |",
-        "",
-        "## 11. Assumptions",
-        "",
-        "- The project adapter is accurate and current.",
-        "- The story file is the authoritative source for the requirement.",
-        "- No company-specific information was used in any stage.",
-        "- The workflow progressed stage by stage in order, with each stage reading only the inputs available from prior stages and the project adapter.",
-        "",
-        "## 12. Unknowns",
-        "",
-        "- Whether an application exists outside this repository.",
-        "- The full list of API endpoints if the REST API is more extensive than login.",
-        "- Whether there are additional security or compliance requirements.",
-        "- Whether the login feature has dependencies on other services.",
-        "- What the Dashboard is (URL, contents, state).",
-        "- Error message text for AC2, AC3, AC4.",
-        "",
-        "## 13. Remaining Actions",
-        "",
-        "| # | Action | Priority | Owner |",
-        "|---|--------|----------|-------|",
-        "| 1 | Enable a test environment in the project adapter | Critical | Project team |",
-        "| 2 | Add application source code or connect to external application | Critical | Project team |",
-        "| 3 | Provide test credentials (valid + invalid) | High | Project team |",
-        "| 4 | Clarify login mechanism (UI vs API) | High | Product owner |",
-        "| 5 | Define error message text for AC2, AC3, AC4 | Medium | Product owner |",
-        "| 6 | Define the Dashboard (URL, contents, state) | Medium | Product owner |",
-        "| 7 | Implement specialist agents (Playwright/web, API) | High | QA engineering |",
-        "| 8 | Implement Playwright test cases for AC1–AC4 | High | QA engineering |",
-        "| 9 | Document API endpoints if API testing is in scope | Medium | API team |",
-        "| 10 | Regenerate story-intake.md from current story file | Medium | QA |",
-        "",
-        "## 14. Human Follow-Up Required",
-        "",
-        "**Yes.** The following require human action:",
-        "- Enabling a test environment (project configuration).",
-        "- Adding application source code or connecting to an external application.",
-        "- Providing test credentials.",
-        "- Clarifying the login mechanism, error message text, Dashboard definition, registration flow, session behavior, password rules, rate limiting, accessibility requirements, and security requirements.",
-        "- Implementing specialist agents and Playwright tests.",
-        "",
-        "The workflow cannot proceed to test execution until the Critical and High priority actions are completed.",
-        "",
-        "---",
-        "",
-        f"*Final QA report generated by qa-run runtime. This report accounts for every stage, including those that were blocked, skipped, or failed. No results were invented. The report clearly separates what was done from what was not done and why.*",
-    ])
+    if story_source:
+        lines.append(f"- **Story file:** {story_source}")
 
-    content = "\n".join(final_lines)
-    art = write_stage_artifact(story_id, "final-report.md", content)
-    return "completed", [art]
+    # 2. What ran
+    stage_rows = _stage_status_table(story_id)
+    lines += ["", "## 2. What ran", ""]
+    if stage_rows:
+        lines += ["| Stage | Status | Reason |", "|-------|--------|--------|"]
+        for label, status, reason in stage_rows:
+            lines.append(f"| {label} | {status} | {reason or ''} |")
+    else:
+        lines.append("This run did not write a stage-status.json, so per-stage status is "
+                     "not available.")
+
+    # 3. Results
+    lines += ["", "## 3. Results", ""]
+    if totals["total"] == 0 and not totals["ran"]:
+        lines += ["No tests were executed in this run. See section 2 for the stage that "
+                  "stopped the run and its reason.", ""]
+    else:
+        lines += [
+            f"**Tests executed:** {totals['total']}",
+            f"**Pass:** {totals['passed']}",
+            f"**Fail:** {totals['failed']}",
+            f"**Blocked:** {totals['blocked']}",
+            "",
+        ]
+        if totals["duration"]:
+            lines += [f"**Playwright duration:** {totals['duration']}", ""]
+        if tests:
+            lines += ["| Test | Status | What the runner reported | Evidence |",
+                      "|------|--------|--------------------------|----------|"]
+            for test in tests:
+                error = (test["error"] or "").replace("|", "/")[:160]
+                if test["status"] == "passed" and not error:
+                    error = "passed, nothing to report"
+                shot = test["screenshot"] or ""
+                lines.append(f"| {test['id']} — {test['name'][:80]} | {test['status']} "
+                             f"| {error or 'no error text captured'} | {shot} |")
+            lines.append("")
+
+    # 4. Failure classification
+    lines += ["", "## 4. Failures and their classification", ""]
+    if classifications:
+        test_failures = [row for row in classifications if row["type"] == "test_failure"]
+        blockers = [row for row in classifications if row["type"] != "test_failure"]
+        headline = f"**Test failures classified:** {len(test_failures)}"
+        if blockers:
+            headline += (f" · **other issues classified:** {len(blockers)} "
+                         "(blockers, not test results)")
+        lines += [headline, "",
+                  "| Category | Count |", "|----------|-------|"]
+        for category, count in sorted(counts.items(), key=lambda item: -item[1]):
+            lines.append(f"| {category} | {count} |")
+        lines += ["", "| Issue | Source | Classification | Confidence |",
+                  "|-------|--------|----------------|------------|"]
+        for row in classifications:
+            lines.append(f"| {row['issue_id']} | {row['source'][:60]} | "
+                         f"{row['classification']} | {row['confidence']} |")
+    elif failures:
+        lines += [f"{len(failures)} test(s) failed and the failure analysis stage did not "
+                  "classify them. See failure-analysis/classifications.md.", ""]
+    else:
+        lines += ["No failures were classified in this run.", ""]
+
+    # 5. Root causes, from the run's own evidence
+    lines += ["", "## 5. Root causes", ""]
+    if failures:
+        by_class: dict[str, list[dict]] = {}
+        for row in classifications:
+            by_class.setdefault(row["classification"], [])
+        for test in failures:
+            label = None
+            for row in classifications:
+                if row["issue_id"] and test["id"] in row["source"]:
+                    label = row["classification"]
+            by_class.setdefault(label or "Not classified", []).append(test)
+        for label, items in by_class.items():
+            if not items:
+                continue
+            names = ", ".join(item["id"] for item in items[:6])
+            example = next((item["error"] for item in items if item["error"]), "")
+            lines.append(f"- **{label} ({len(items)} test(s)):** {names}."
+                         + (f" The runner reported: \"{example}\"" if example else ""))
+            shot = next((item["screenshot"] for item in items if item["screenshot"]), "")
+            if shot:
+                lines.append(f"  - Evidence: {shot}")
+    elif totals["total"]:
+        lines.append("- No test failed in this run, so there is no failure root cause to "
+                     "report.")
+    else:
+        blockers = [f"{label}: {reason}" for label, status, reason in stage_rows
+                    if status in ("blocked", "failed") and reason]
+        if blockers:
+            lines.append("The run stopped before tests executed, for these recorded reasons:")
+            lines += [f"- {item}" for item in blockers]
+        else:
+            lines.append("The run recorded no failure and no blocker reason.")
+    if "k6 available: NO" in (exec_text or ""):
+        lines += ["- **Performance testing was not run:** k6 is not installed in this "
+                  "environment. k6 scripts were generated as text but never executed."]
+
+    # 6. Evidence
+    lines += ["", "## 6. Evidence", ""]
+    shots = [t["screenshot"] for t in tests if t["screenshot"]]
+    if shots:
+        lines.append(f"Failure screenshots for {len(shots)} test(s):")
+        lines += [f"- {shot}" for shot in shots]
+    else:
+        lines.append("No failure screenshots were recorded by this run.")
+    story_dir = _story_state_dir(story_id)
+    evidence_files = []
+    evidence_dir = story_dir / "evidence"
+    if evidence_dir.is_dir():
+        evidence_files = sorted(p.name for p in evidence_dir.glob("*.png"))
+    if evidence_files:
+        lines.append("")
+        lines.append(f"Pictures in {evidence_dir.relative_to(ROOT)}: "
+                     + ", ".join(evidence_files[:20]))
+    lines.append("")
+    lines.append("Artifacts for every stage are under "
+                 f"shared-state/{story_id}/; the whole run can be downloaded as a zip "
+                 "from the run view.")
+
+    # 7. Review
+    lines += ["", "## 7. Independent review", ""]
+    review_summary = ""
+    for line in (review_text or "").splitlines():
+        if line.strip().startswith(("**Overall", "Overall judgment", "**Verdict", "**Rating")):
+            review_summary = line.strip()
+            break
+    if review_summary:
+        lines.append(review_summary)
+    elif review_text:
+        lines.append("The review stage wrote review/review-report.md; see that file for "
+                     "its findings.")
+    else:
+        lines.append("The review stage did not run in this run.")
+
+    # 8. Risks
+    lines += ["", "## 8. Risks carried forward", ""]
+    risk_lines = [line.strip() for line in (risk_text or "").splitlines()
+                  if "Severity:" in line][:6]
+    if risk_lines:
+        lines += [f"- {line.lstrip('- ').strip()}" for line in risk_lines]
+    else:
+        lines.append("No risk line with a severity was recorded in risk/output.md.")
+
+    # 9. What this report does not claim
+    lines += [
+        "",
+        "## 9. What this report does not claim",
+        "",
+        "- It does not claim the product is good or bad beyond what the tests above show.",
+        "- A failing test is not automatically a product defect: section 4 says which "
+        "failures were classified, and how confident that classification is.",
+        "- Anything this run could not observe is absent here rather than assumed.",
+    ]
+    if missing_artifacts:
+        lines += ["", f"Artifacts that were expected but missing: "
+                      + ", ".join(missing_artifacts) + "."]
+
+    content = "\n".join(lines) + "\n"
+    artifact = write_stage_artifact(story_id, "final-report.md", content)
+    return "completed", [artifact]
 
 
 # ── Main ────────────────────────────────────────────────────────────────────

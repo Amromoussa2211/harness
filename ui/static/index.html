@@ -278,6 +278,31 @@
     </div>
     <p class="form-error" id="projError" hidden></p>
   </section>
+
+  <section class="drawer-section" id="resetSection">
+    <h3>Start clean</h3>
+    <p class="drawer-note">
+      Deletes every run this app has made: the run list, the story folders under
+      <code>shared-state/</code>, and the generated project folders under <code>projects/ui-*</code>.
+      Your settings, model key, integrations, tokens and saved projects are not touched.
+    </p>
+    <div class="int-actions">
+      <button class="ghost small danger" type="button" id="resetBtn">Start clean…</button>
+    </div>
+    <div class="reset-confirm" id="resetConfirm" hidden>
+      <p class="reset-lead" id="resetLead"></p>
+      <ul class="reset-list" id="resetList"></ul>
+      <label class="reset-option">
+        <input type="checkbox" id="resetSavedProjects">
+        Also delete my saved projects and their stored credentials
+      </label>
+      <div class="int-actions">
+        <button class="primary small danger" type="button" id="resetGo">Delete and start clean</button>
+        <button class="ghost small" type="button" id="resetCancel">Cancel</button>
+      </div>
+    </div>
+    <p class="form-error" id="resetError" hidden></p>
+  </section>
 </aside>
 
 <script src="/static/app.js"></script>
