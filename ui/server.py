@@ -718,7 +718,68 @@ def save_projects(data: dict) -> None:
         pass
 
 
-def attempt_login(project: dict) -> dict:
+SIGN_IN_WORDS = ("login", "log-in", "signin", "sign-in", "auth", "account")
+
+
+def auth_wall(crawl: dict) -> dict | None:
+    """Does this site put its content behind a sign-in, and what does the form ask for?"""
+    for flow in crawl.get("flows") or []:
+        fields = [str(field) for field in (flow.get("fields") or [])]
+        names = " ".join(fields).lower()
+        page = str(flow.get("page") or "")
+        looks_like_sign_in = any(word in page.lower() for word in SIGN_IN_WORDS)
+        has_password = "password" in names
+        has_code = "code" in names or "otp" in names
+        has_phone = "phone" in names or "tel" in names
+        if has_password or (has_code and (has_phone or looks_like_sign_in)) or (
+                has_phone and looks_like_sign_in):
+            return {
+                "login_page": page,
+                "fields": fields,
+                "kind": "password" if has_password else "code",
+                "asks_for": ("a password" if has_password
+                             else "a phone number and a one-time code" if has_phone
+                             else "a one-time code"),
+            }
+    for page in crawl.get("pages") or []:
+        url = str(page.get("url") or "")
+        if page.get("forms") and any(word in url.lower() for word in SIGN_IN_WORDS):
+            return {"login_page": url, "fields": [], "kind": "unknown",
+                    "asks_for": "a sign-in the crawl could not read"}
+    return None
+
+
+def site_origin(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme else url
+
+
+def save_run_credentials(site: str, login_page: str, username: str, secret: str,
+                         project_id: str = "") -> dict:
+    """Store what the person typed, encrypted, in the same place projects live."""
+    store = load_projects()
+    project_id = project_id or ("proj-" + secrets.token_hex(4))
+    existing = next((item for item in store["projects"] if item.get("id") == project_id), {})
+    entry = {
+        "id": project_id,
+        "name": existing.get("name") or ("Site sign-in for " + site),
+        "base_url": existing.get("base_url") or login_page or site,
+        "auth": "password",
+        "username": username,
+        "username_hint": ((username[:3] + "\u2026" + username[-2:])
+                          if len(username) > 5 else ("set" if username else "")),
+        "created_at": existing.get("created_at") or now_iso(),
+        "needs_login": True,
+        "secret": encrypt_secret(secret) if secret else existing.get("secret") or {},
+    }
+    store["projects"] = [item for item in store["projects"] if item.get("id") != project_id] + [entry]
+    if not store.get("active"):
+        store["active"] = project_id
+    save_projects(store)
+    return entry
+
+
+def attempt_login(project: dict, code: str = "") -> dict:
     """Sign in once with the project's credentials and keep the session."""
     if not project or not project.get("secret"):
         return {}
@@ -729,6 +790,10 @@ def attempt_login(project: dict) -> dict:
                 "at": now_iso()}
     env = harness_env(load_settings(), project)
     env["QA_AUTH_DIR"] = str(WORKSPACE_DIR / ".auth")
+    if code:
+        env["QA_LOGIN_CODE"] = code
+    if project.get("base_url"):
+        env["QA_LOGIN_URL"] = project["base_url"]
     try:
         proc = subprocess.run([node, str(script)], cwd=str(WORKSPACE_DIR), env=env,
                               capture_output=True, text=True, timeout=120)
@@ -1087,6 +1152,9 @@ def render_crawl(url: str, device: str = "desktop", max_pages: int = 6) -> dict 
     if chrome_path():
         env["PW_CHANNEL"] = "chrome"
     env["QA_DEVICE"] = device
+    state_file = WORKSPACE_DIR / ".auth" / "state.json"
+    if state_file.exists():
+        env["QA_STORAGE_STATE"] = str(state_file)
     try:
         proc = subprocess.run([node, str(script), url, str(max_pages)],
                               cwd=str(WORKSPACE_DIR), env=env, capture_output=True,
@@ -1191,6 +1259,108 @@ def describe_fields(fields: list) -> tuple[list[str], int]:
     return known, unnamed
 
 
+
+def expand_stories(stories: list[dict], crawl: dict) -> tuple[list[dict], dict]:
+    """More than one test per page, from rules alone, and a count you can explain.
+
+    Each addition is a rule anyone can check against the crawl: a page that renders,
+    a form that must refuse an empty submit, a control nobody can name, the links a
+    page offers. Nothing here is invented to raise the number.
+    """
+    pages = crawl.get("pages") or []
+    forms_by_page: dict[str, list[dict]] = {}
+    for flow in crawl.get("flows") or []:
+        forms_by_page.setdefault(str(flow.get("page") or ""), []).append(flow)
+
+    def taken(title: str) -> bool:
+        return any(story["title"] == title for story in stories)
+
+    added = 0
+    for page in pages:
+        if len(stories) >= 40:
+            break
+        url = str(page.get("url") or "")
+        if not page.get("ok") or not url:
+            continue
+        label = _page_label(url)
+        headings = page.get("headings") or []
+        if headings and not taken(f"{label} shows its heading"):
+            stories.append({
+                "id": "", "priority": "P2",
+                "title": f"{label} shows its heading",
+                "evidence": f"rendered heading “{headings[0]}” on {url}",
+                "story": (f"As a visitor I want the page at {label} to show its heading "
+                          f"“{headings[0]}”, so that I know I am where the link said I would be."),
+                "criteria": [
+                    f"A heading with the text “{headings[0]}” is visible",
+                    "The page has a title",
+                ],
+            })
+            added += 1
+        if page.get("links") and not taken(f"{label} links somewhere that answers"):
+            stories.append({
+                "id": "", "priority": "P3",
+                "title": f"{label} links somewhere that answers",
+                "evidence": f"{page.get('links')} link(s) on {url}",
+                "story": (f"As a visitor I want the links on {label} to lead to pages that "
+                          "answer, so that I can move around the site."),
+                "criteria": ["Following a link from this page reaches a page that answers",
+                             "The page it reaches is not an error page"],
+            })
+            added += 1
+        for flow in forms_by_page.get(url, []):
+            fields = flow.get("fields") or []
+            asked, unnamed = describe_fields(fields)
+            if not taken(f"The form at {label} refuses an empty submit"):
+                stories.append({
+                    "id": "", "priority": "P1",
+                    "title": f"The form at {label} refuses an empty submit",
+                    "evidence": f"form on {url} with {len(fields)} field(s)",
+                    "story": (f"As a visitor I want the form at {label} to tell me what is "
+                              "missing instead of failing silently, so that I know what to do."),
+                    "criteria": ["Submitting the empty form does not navigate away",
+                                 "The page stays usable and shows something, not a blank screen"],
+                })
+                added += 1
+            if unnamed and not taken(f"{label} has {unnamed} control(s) with no readable name"):
+                stories.append({
+                    "id": "", "priority": "P3",
+                    "title": f"{label} has {unnamed} control(s) with no readable name",
+                    "evidence": f"{unnamed} of {len(fields)} controls on {url} carry no name",
+                    "story": ("As a screen reader user I want every control to have a name, "
+                              "so that I can tell what each one is for."),
+                    "criteria": ["Each control on the form has a label or an accessible name",
+                                 "The harness can name every control it fills"],
+                })
+                added += 1
+
+    for number, story in enumerate(stories, start=1):
+        story["id"] = f"EX-{number}"
+
+    coverage = {
+        "pages_found": len(pages),
+        "pages_ok": sum(1 for page in pages if page.get("ok")),
+        "forms_found": len(crawl.get("flows") or []),
+        "stories": len(stories),
+        "added_by_rules": added,
+        "crawl_depth": len(pages),
+    }
+    limits = []
+    if coverage["pages_found"] < 3:
+        limits.append("the crawl found fewer than three pages to work from")
+    if crawl.get("signed_in") is False:
+        limits.append("nothing behind a sign-in was reached")
+    unnamed_total = sum(describe_fields(flow.get("fields") or [])[1]
+                        for flow in crawl.get("flows") or [])
+    if unnamed_total:
+        limits.append(f"{unnamed_total} control(s) carry no name the harness can read, so "
+                      "nothing is asserted about them")
+    limits.append("the story names no expected text and no state after a submit, so no test "
+                  "checks wording")
+    coverage["limited_by"] = limits
+    return stories, coverage
+
+
 def _page_label(url: str) -> str:
     """The part of a URL a person would name it by: path plus query."""
     parsed = urllib.parse.urlparse(url)
@@ -1198,6 +1368,36 @@ def _page_label(url: str) -> str:
     if parsed.query:
         label += "?" + parsed.query
     return label
+
+
+def merge_crawls(before: dict, after: dict) -> dict:
+    """What the site showed before and after signing in, as one crawl."""
+    pages: list[dict] = []
+    seen: set[str] = set()
+    for source in (before, after):
+        for page in source.get("pages") or []:
+            url = str(page.get("url") or "")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            pages.append(page)
+    flows: list[dict] = []
+    flow_keys: set[str] = set()
+    for source in (before, after):
+        for flow in source.get("flows") or []:
+            key = f"{flow.get('page')}::{flow.get('kind')}::{len(flow.get('fields') or [])}"
+            if key in flow_keys:
+                continue
+            flow_keys.add(key)
+            flows.append(flow)
+    return {
+        "start": (before or after).get("start"),
+        "fetched_at": now_iso(),
+        "rendered": True,
+        "pages": pages,
+        "flows": flows,
+        "signed_in": True,
+    }
 
 
 def derive_stories(crawl: dict) -> list[dict]:
@@ -1370,6 +1570,12 @@ def build_story(run: dict) -> str:
                 l["text"] for l in snap["links"][:10]))
         if snap.get("error"):
             lines.append(f"- Site intake warning: {snap['error']}")
+        wall = run.get("auth_wall")
+        if wall:
+            lines.append(f"- Sign-in page: {wall.get('login_page')} (asks for "
+                         f"{wall.get('asks_for')})")
+        for missed in run.get("unreachable") or []:
+            lines.append(f"- Not reached: {missed.get('page')} — {missed.get('why')}")
         if data.get("device") and data["device"] != "desktop":
             label = DEVICES.get(data["device"], {}).get("label", data["device"])
             lines.append(f"- Target device: {label} (mobile web).")
@@ -1554,7 +1760,8 @@ class Run:
                                            preset["user_agent"],
                                            device=self.state["input"].get("device") or "desktop")
                         self.state["crawl"] = crawl
-                        self.state["stories"] = derive_stories(crawl)
+                        self.state["stories"], self.state["coverage"] = expand_stories(
+                            derive_stories(crawl), crawl)
                         self.state["needs_login"] = any(
                             "password" in str(field).lower()
                             for flow in crawl.get("flows", [])
@@ -1569,6 +1776,26 @@ class Run:
                             save_projects(store)
                         self.log(f"Explored {len(crawl['pages'])} pages · "
                                  f"derived {len(self.state['stories'])} stories with priorities")
+                        wall = auth_wall(crawl)
+                        self.state["auth_wall"] = wall
+                        project = project_by_id(
+                            (self.state.get("input") or {}).get("project_id") or "")
+                        has_secret = bool(project and project.get("secret"))
+                        if wall and not has_secret:
+                            self.state["credential_request"] = {
+                                "site": site_origin(self.state["input"]["url"]),
+                                "login_page": wall["login_page"],
+                                "asks_for": wall["asks_for"],
+                                "fields": wall["fields"],
+                                "why": ("The site has a sign-in page and this run has no "
+                                        "credentials for it. Without them the pages behind "
+                                        "it cannot be reached or tested."),
+                            }
+                            self.log("Paused: the site asks for a sign-in at "
+                                     + str(wall["login_page"]))
+                            self.save()
+                            self.set_status("awaiting_credentials")
+                            return
                         self.save()
                     else:
                         self.log("Site intake failed: " + snapshot["error"])
@@ -1579,9 +1806,59 @@ class Run:
                 self.log(f"Run failed: {exc}")
                 self.set_status("failed", str(exc))
 
+    def resume_without_credentials(self) -> None:
+        """Carry on without signing in, and say what that leaves untested."""
+        wall = self.state.get("auth_wall") or {}
+        self.state["unreachable"] = [{
+            "page": wall.get("login_page") or self.state["input"].get("url"),
+            "why": ("the site asks for " + str(wall.get("asks_for") or "a sign-in")
+                    + " and this run was not given credentials"),
+        }]
+        self.state["credential_request"] = None
+        self.log("Continuing without signing in; the report will name what stayed out of reach.")
+        self.save()
+        self.resume()
+
+    def provide_credentials(self, username: str, password: str, code: str = "") -> dict:
+        """Store the sign-in details, use them once, then continue the run."""
+        site = site_origin(self.state["input"].get("url") or "")
+        wall = self.state.get("auth_wall") or {}
+        project = save_run_credentials(site, wall.get("login_page") or site,
+                                       username, password,
+                                       (self.state.get("input") or {}).get("project_id") or "")
+        self.state.setdefault("input", {})["project_id"] = project["id"]
+        self.state["project_ref"] = {key: value for key, value in project.items()
+                                     if key != "secret"}
+        self.log("Signing in with the details just entered")
+        login = attempt_login(project, code=code)
+        self.state["login"] = login
+        self.save()
+        if not login.get("ok"):
+            self.log("Sign-in did not take: " + str(login.get("reason") or "no reason given"))
+            return {"ok": False, "reason": login.get("reason") or "the sign-in did not take",
+                    "needs_code": bool(login.get("needs_code"))}
+        self.log("Signed in. Exploring again, now with the session")
+        preset = DEVICES.get(self.state["input"].get("device") or "desktop", DEVICES["desktop"])
+        # Start where the sign-in landed: that is the first page behind the login.
+        start = login.get("url") or self.state["input"]["url"]
+        crawl = crawl_site(start, preset["user_agent"],
+                           device=self.state["input"].get("device") or "desktop")
+        if crawl:
+            merged = merge_crawls(self.state.get("crawl") or {}, crawl)
+            self.log(f"Signed-in crawl reached {len(crawl.get('pages') or [])} pages; "
+                     f"{len(merged.get('pages') or [])} in total")
+            self.state["crawl"] = merged
+            self.state["stories"], self.state["coverage"] = expand_stories(
+                derive_stories(merged), merged)
+        self.state["credential_request"] = None
+        self.save()
+        threading.Thread(target=self.resume, daemon=True).start()
+        return {"ok": True, "reason": login.get("reason", "signed in")}
+
     def resume(self) -> None:
         """Continue a run whose site intake needed a human decision."""
-        self.log("Continuing past the failed site intake.")
+        self.cancelled = False        # a run loaded from disk starts out cancelled
+        self.log("Continuing.")
         with RUN_QUEUE:
             try:
                 self._proceed_locked()
@@ -1591,8 +1868,9 @@ class Run:
 
     def _proceed_locked(self) -> None:
         """Write the project/story files and walk the stages. Caller holds RUN_QUEUE."""
-        if self.state["status"] == "awaiting_confirmation":
+        if self.state["status"] in ("awaiting_confirmation", "awaiting_credentials"):
             self.state["error"] = ""
+        self.state["credential_request"] = None
         self.write_inputs()
         project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
         if project and project.get("secret"):
@@ -1987,7 +2265,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_project_post(path)
             elif path.startswith("/api/integrations/"):
                 self.handle_integration_post(path)
+            elif path.startswith("/api/runs/") and path.endswith("/credentials"):
+                run = load_run(path.split("/")[3])
+                if not run:
+                    self.send_json({"error": "no such run"}, 404)
+                    return
+                if run.state["status"] != "awaiting_credentials":
+                    self.send_json({"error": "this run is not waiting for a sign-in"}, 409)
+                    return
+                body = self.body_json()
+                username = (body.get("username") or "").strip()
+                password = body.get("password") or ""
+                code = (body.get("code") or "").strip()
+                if not username or (not password and not code):
+                    self.send_json({"error": "a username is needed, plus a password or a "
+                                             "one-time code"}, 400)
+                    return
+                self.send_json(run.provide_credentials(username, password, code))
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
+                run = load_run(path.split("/")[3])
+                if run and run.state["status"] == "awaiting_credentials":
+                    threading.Thread(target=run.resume_without_credentials,
+                                     daemon=True).start()
+                    self.send_json({"ok": True})
+                    return
                 run = load_run(path.split("/")[3])
                 if not run:
                     self.send_json({"error": "no such run"}, 404)

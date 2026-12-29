@@ -683,7 +683,7 @@ async function selectRun(id) {
 function poll() {
   clearInterval(state.pollTimer);
   const status = state.currentRun?.status;
-  if (!['queued', 'intake', 'exploring', 'running'].includes(status)) return;
+  if (!['queued', 'intake', 'exploring', 'running', 'awaiting_credentials'].includes(status)) return;
   state.pollTimer = setInterval(async () => {
     if (!state.current) return;
     try {
@@ -693,7 +693,7 @@ function poll() {
     }
     await loadEvidence(state.current);
     renderRun();
-    if (!['queued', 'intake', 'exploring', 'running'].includes(state.currentRun.status)) {
+    if (!['queued', 'intake', 'exploring', 'running', 'awaiting_credentials'].includes(state.currentRun.status)) {
       clearInterval(state.pollTimer);
       loadRuns();
     }
@@ -705,7 +705,8 @@ function poll() {
 function statusWord(status) {
   return ({
     queued: 'queued', intake: 'reading site', exploring: 'exploring the site', running: 'running',
-    awaiting_confirmation: 'waiting on you', done: 'done', stopped: 'stopped',
+    awaiting_confirmation: 'waiting on you',
+    awaiting_credentials: 'waiting on a sign-in', done: 'done', stopped: 'stopped',
     failed: 'failed', completed: 'completed', blocked: 'blocked',
     skipped: 'skipped', pending: 'pending', in_progress: 'running',
   })[status] || status || '';
@@ -782,8 +783,12 @@ function renderRun() {
       ${loginNotice}
     </header>`);
 
+  if (run.credential_request && run.status === 'awaiting_credentials') {
+    parts.push(renderCredentialRequest(run));
+  }
   if (run.intake) parts.push(renderIntake(run));
   if (run.crawl) parts.push(renderExploration(run));
+  if (run.coverage) parts.push(renderCoverage(run));
   if (run.stages?.length) parts.push(renderStages(run));
   parts.push(renderEvidence());
   if (run.final_report) parts.push(renderReport(run));
@@ -805,6 +810,45 @@ function renderRun() {
   const cont = $('#continueBtn');
   if (cont) cont.addEventListener('click', async () => {
     await api(`/api/runs/${run.id}/continue`, { method: 'POST' }).catch(() => {});
+    poll();
+  });
+  const credGo = $('#credGo');
+  if (credGo) credGo.addEventListener('click', async () => {
+    const error = $('#credError');
+    error.hidden = true;
+    credGo.disabled = true;
+    credGo.textContent = 'Signing in…';
+    const payload = {
+      username: $('#credUser').value.trim(),
+      password: $('#credSecret').value,
+      code: ($('#credCode') || {}).value || '',
+    };
+    try {
+      const result = await api(`/api/runs/${run.id}/credentials`, {
+        method: 'POST', body: JSON.stringify(payload),
+      });
+      if (!result.ok) {
+        error.textContent = result.reason || 'the sign-in did not take';
+        error.hidden = false;
+        credGo.disabled = false;
+        credGo.textContent = 'Sign in and continue';
+        return;
+      }
+      state.currentRun = await api(`/api/runs/${run.id}`);
+      renderRun();
+      poll();
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+      credGo.disabled = false;
+      credGo.textContent = 'Sign in and continue';
+    }
+  });
+  const credSkip = $('#credSkip');
+  if (credSkip) credSkip.addEventListener('click', async () => {
+    await api(`/api/runs/${run.id}/continue`, { method: 'POST' }).catch(() => {});
+    state.currentRun = await api(`/api/runs/${run.id}`);
+    renderRun();
     poll();
   });
   $$('.stage-row').forEach((row) => row.addEventListener('click', () => toggleStage(row.dataset.stage)));
@@ -890,6 +934,58 @@ function renderExploration(run) {
         <tbody>${rows}</tbody>
       </table>
       <div class="stories">${cards}</div>
+    </section>`;
+}
+
+function renderCredentialRequest(run) {
+  const req = run.credential_request;
+  if (!req || run.status !== 'awaiting_credentials') return '';
+  const asksCode = /code/i.test(req.asks_for || '');
+  const asksPhone = /phone/i.test(req.asks_for || '');
+  return `
+    <section class="cred-panel">
+      <h3>This site wants a sign-in</h3>
+      <p>
+        The run found a sign-in page at <code>${esc(req.login_page || req.site)}</code> that asks
+        for ${esc(req.asks_for || 'a sign-in')}. ${esc(req.why || '')}
+      </p>
+      <div class="cred-fields">
+        <label for="credUser">${asksPhone ? 'Phone number or email' : 'Username or email'}</label>
+        <input id="credUser" type="text" autocomplete="off" spellcheck="false">
+        <label for="credSecret">${asksCode ? 'Password <span class="opt">only if the site asks for one</span>' : 'Password'}</label>
+        <input id="credSecret" type="password" autocomplete="off">
+        ${asksCode ? '<label for="credCode">One-time code <span class="opt">if the site asks for one</span></label><input id="credCode" type="text" inputmode="numeric" autocomplete="off">' : ''}
+      </div>
+      <p class="cred-note">
+        Stored encrypted with this site's project, the same place the harness keeps any other
+        test credentials. It is never written to the run log and never sent back to this page.
+      </p>
+      <div class="cred-actions">
+        <button class="primary small" type="button" id="credGo">Sign in and continue</button>
+        <button class="ghost small" type="button" id="credSkip">Continue without signing in</button>
+      </div>
+      <p class="form-error" id="credError" hidden></p>
+    </section>`;
+}
+
+function renderCoverage(run) {
+  const c = run.coverage;
+  if (!c) return '';
+  const limits = (c.limited_by || []).map((line) => `<li>${esc(line)}</li>`).join('');
+  return `
+    <section class="coverage">
+      <div class="coverage-head">
+        <h3>How many tests, and why</h3>
+        <span class="count">${esc(c.stories)} scenario${c.stories === 1 ? '' : 's'} derived</span>
+      </div>
+      <div class="coverage-facts">
+        <span><strong>${esc(c.pages_found)}</strong> pages found</span>
+        <span><strong>${esc(c.pages_ok)}</strong> answered</span>
+        <span><strong>${esc(c.forms_found)}</strong> form(s)</span>
+        <span><strong>${esc(c.stories)}</strong> scenarios</span>
+        <span><strong>${esc(c.added_by_rules || 0)}</strong> added by rules</span>
+      </div>
+      ${limits ? `<div class="coverage-limits"><span>What limited it</span><ul>${limits}</ul></div>` : ''}
     </section>`;
 }
 

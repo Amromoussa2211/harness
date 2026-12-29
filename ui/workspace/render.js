@@ -23,7 +23,13 @@ const presets = {
     return;
   }
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL || 'chrome' });
-  const context = await browser.newContext({ ...(presets[device] || {}) });
+  // A signed-in session, when the run has one, so pages behind the login are reachable.
+  const statePath = process.env.QA_STORAGE_STATE || '';
+  const contextOptions = { ...(presets[device] || {}) };
+  if (statePath) {
+    try { contextOptions.storageState = statePath; } catch (e) {}
+  }
+  const context = await browser.newContext(contextOptions);
   const page = await context.newPage();
   const pages = [];
   const seen = new Set();
