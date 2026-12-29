@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import argparse
 import yaml
 from datetime import datetime, timezone
@@ -1074,6 +1075,114 @@ def _execute_ai_specification(stage_name, story_id, story_source, project_config
     return "completed", [str(art_path)]
 
 
+def _ai_scenario_batches(story_source: str, site_facts: str, limit: int = 8) -> list[dict]:
+    """One small ask per page or flow, instead of one giant answer for the site.
+
+    A long answer is what a free model truncates, and a truncated answer is not JSON.
+    Each batch carries one page's story, its controls, and nothing else.
+    """
+    try:
+        story_text = Path(story_source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        story_text = ""
+    sections: list[dict] = []
+    current: dict | None = None
+    for line in story_text.splitlines():
+        if line.startswith("### "):
+            if current:
+                sections.append(current)
+            current = {"heading": line[4:].strip(), "lines": []}
+        elif current is not None:
+            if line.startswith("## "):
+                sections.append(current)
+                current = None
+            else:
+                current["lines"].append(line)
+    if current:
+        sections.append(current)
+    if not sections:
+        return [{"heading": "the site", "text": story_text[:2000] + "\n\n" + site_facts[:2000]}]
+
+    batches = []
+    seen_pages: set[str] = set()
+    for section in sections:
+        body = "\n".join(section["lines"]).strip()
+        page = ""
+        match = re.search(r"https?://[^\s)]+", body)
+        if match:
+            page = match.group(0).rstrip(".,)")
+        key = page or section["heading"]
+        if key in seen_pages:
+            continue
+        seen_pages.add(key)
+        batches.append({"heading": section["heading"], "page": page,
+                        "text": f"{section['heading']}\n\n{body}"})
+        if len(batches) >= limit:
+            break
+    return batches
+
+
+def _run_designer_in_batches(engine, spec_text: str, grill_text: str, project_config,
+                             site_facts: str, batches: list[dict]):
+    """Ask the model once per batch, keep what parses, and report what did not."""
+    collected: list[dict] = []
+    attempts: list[dict] = []
+    first_model = ""
+    try:
+        total_budget = float(os.environ.get("AI_BATCH_BUDGET_S", "240"))
+    except ValueError:
+        total_budget = 240.0
+    deadline = time.time() + total_budget
+    for batch in batches:
+        if time.time() >= deadline:
+            attempts.append({"page": batch["heading"], "ok": False, "model": "",
+                             "error": f"not asked: the model budget of {total_budget:.0f}s "
+                                      "ran out"})
+            continue
+        prompt = (f"One page or flow only: {batch['heading']}\n\n{batch['text']}\n\n"
+                  "Write the positive, negative and edge scenarios for THIS page or flow "
+                  "only, using the controls listed. Do not describe any other page.")
+        result = engine.run_test_designer(prompt, "", project_config, site_facts)
+        model = getattr(result, "model", "") or ""
+        first_model = first_model or model
+        if result.status == "success" and (result.output or {}).get("scenarios"):
+            for scenario in result.output["scenarios"]:
+                name = str(scenario.get("name") or "").strip()
+                if not name:
+                    continue
+                if any(name.lower() == str(item.get("name", "")).lower() for item in collected):
+                    continue
+                scenario.setdefault("linked_spec", batch["heading"])
+                scenario["page"] = batch["page"] or batch["heading"]
+                collected.append(scenario)
+            attempts.append({"page": batch["heading"], "ok": True, "model": model,
+                             "scenarios": len(result.output["scenarios"])})
+        else:
+            attempts.append({"page": batch["heading"], "ok": False, "model": model,
+                             "error": (result.error or "no scenarios returned")[:200]})
+
+    ok_batches = [item for item in attempts if item["ok"]]
+
+    class _Combined:
+        pass
+
+    combined = _Combined()
+    combined.status = "success" if collected else "failed"
+    combined.output = {"scenarios": collected, "scenario_count": len(collected)}
+    combined.error = ("; ".join(f"{item['page']}: {item['error']}"
+                                for item in attempts if not item["ok"])[:600]
+                      or "the model returned no scenario for any page")
+    combined.model = first_model
+    combined.latency_ms = 0
+    combined.prompt_tokens = 0
+    combined.completion_tokens = 0
+    combined.cost_usd = 0
+    combined.batches = attempts
+    combined.ok_batches = len(ok_batches)
+    combined.total_batches = len(attempts)
+    return combined
+
+
 def _site_facts_from_story(story_source: str, shared_state_dir: Path) -> str:
     """The pages, forms and controls the crawl saw, in the words of this run's story."""
     lines: list[str] = []
@@ -1182,7 +1291,9 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
     grill_text = grill_art.read_text(errors="replace") if grill_art.exists() else ""
 
     site_facts = _site_facts_from_story(story_source, shared_state_dir)
-    result = engine.run_test_designer(spec_text, grill_text, project_config, site_facts)
+    batches = _ai_scenario_batches(story_source, site_facts)
+    result = _run_designer_in_batches(engine, spec_text, grill_text, project_config,
+                                      site_facts, batches)
 
     art_dir = shared_state_dir / "ai-test-design"
     art_dir.mkdir(parents=True, exist_ok=True)
@@ -1219,6 +1330,21 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
                 md_lines.append(f"**Notes:** {sc['notes']}")
             md_lines.append("")
 
+        if batches:
+            md_lines.append("## How the model was asked")
+            md_lines.append("")
+            md_lines.append(f"{len(answered)} of {len(batches)} page(s) produced usable "
+                            "scenarios, one request per page so a long answer could not be "
+                            "truncated.")
+            md_lines.append("")
+            for item in batches:
+                state = ("answered" if item.get("ok") else "failed")
+                detail = (f"{item.get('scenarios', 0)} scenario(s)"
+                          if item.get("ok") else str(item.get("error", ""))[:160])
+                md_lines.append(f"- **{item.get('page')}** — {state} "
+                                f"({item.get('model') or 'no model'}) {detail}")
+            md_lines.append("")
+
         if output.get("coverage_summary"):
             md_lines.append("## Coverage Summary")
             md_lines.append("")
@@ -1240,13 +1366,17 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
             for unc in output["uncertainties"]:
                 md_lines.append(f"- {unc}")
             md_lines.append("")
-    elif result.status == "success" and ai_cfg.provider == "noop":
+    elif not answered:
         md_lines.append("## No model answered, so the rule-based design stands")
         md_lines.append("")
-        md_lines.append("The chain fell back to the built-in noop model, whose canned demo "
-                        "scenarios have nothing to do with this site. They were not used: "
-                        "the run keeps the scenarios derived from the crawl "
+        md_lines.append("Every request to the model chain came back with something this "
+                        "stage could not use: a reply that was not JSON, a truncated reply, "
+                        "or the built-in noop demo. Nothing the model said was used. The run "
+                        "keeps the scenarios derived from the crawl "
                         "(test-design/output.md, rule-based).")
+        for item in batches:
+            md_lines.append("")
+            md_lines.append(f"- **{item.get('page')}** — {str(item.get('error'))[:200]}")
     else:
         md_lines.append(f"## AI Test Design Failed")
         md_lines.append(f"**Error:** {result.error}")
@@ -1266,8 +1396,10 @@ def _execute_ai_test_design(stage_name, story_id, story_source, project_config,
     # Only a real model answer may replace the rule-based design. The noop provider
     # emits a canned demo suite (valid login, invalid credentials, dashboard); writing
     # that over the grounded scenarios would be worse than having no model at all.
-    real_model = (result.status == "success" and output.get("scenarios")
-                  and ai_cfg.provider != "noop")
+    batches = getattr(result, "batches", []) or []
+    answered = [item for item in batches
+                if item.get("ok") and "noop" not in str(item.get("model", "")).lower()]
+    real_model = bool(output.get("scenarios")) and bool(answered)
     if real_model:
         table_art = _write_ai_scenarios_as_test_design(story_id, output["scenarios"],
                                                        ai_cfg, site_facts)
