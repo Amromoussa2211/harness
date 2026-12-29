@@ -618,3 +618,5 @@ table.pages td.num { text-align: right; font-family: var(--mono); }
 .reset-option { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
 button.danger { border-color: var(--red); color: var(--red); }
 button.danger:hover { background: rgba(255, 107, 107, 0.10); }
+button.primary.danger { background: #c0392b; border-color: #c0392b; color: #fff; }
+button.primary.danger:hover { background: #a83226; }
