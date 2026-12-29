@@ -692,6 +692,14 @@ function poll() {
       return;
     }
     await loadEvidence(state.current);
+    // A panel he is typing into must not be rebuilt under him: while the run waits
+    // for a sign-in, only a change of status is worth a re-render.
+    const waiting = state.currentRun && state.currentRun.status === 'awaiting_credentials';
+    if (waiting && state.lastPolledStatus === 'awaiting_credentials') {
+      state.lastPolledStatus = 'awaiting_credentials';
+      return;
+    }
+    state.lastPolledStatus = state.currentRun ? state.currentRun.status : '';
     renderRun();
     if (!['queued', 'intake', 'exploring', 'running', 'awaiting_credentials'].includes(state.currentRun.status)) {
       clearInterval(state.pollTimer);
@@ -706,7 +714,8 @@ function statusWord(status) {
   return ({
     queued: 'queued', intake: 'reading site', exploring: 'exploring the site', running: 'running',
     awaiting_confirmation: 'waiting on you',
-    awaiting_credentials: 'waiting on a sign-in', done: 'done', stopped: 'stopped',
+    awaiting_credentials: 'waiting on a sign-in', interrupted: 'interrupted', done: 'done',
+    stopped: 'stopped',
     failed: 'failed', completed: 'completed', blocked: 'blocked',
     skipped: 'skipped', pending: 'pending', in_progress: 'running',
   })[status] || status || '';
@@ -763,6 +772,8 @@ function renderRun() {
           <button class="ghost" id="downloadBtn">Download artifacts</button>
           ${['queued', 'intake', 'running'].includes(run.status)
             ? '<button class="ghost" id="stopBtn">Stop</button>' : ''}
+          ${run.status === 'interrupted'
+            ? '<button class="primary small" id="resumeBtn">Resume this run</button>' : ''}
         </div>
       </div>
       <div class="meta-row">
@@ -803,6 +814,13 @@ function renderRun() {
   $('#downloadBtn').addEventListener('click', () => {
     window.location.href = `/api/runs/${run.id}/download`;
   });
+  const resume = $('#resumeBtn');
+  if (resume) resume.addEventListener('click', async () => {
+    await api(`/api/runs/${run.id}/resume`, { method: 'POST' }).catch(() => {});
+    state.currentRun = await api(`/api/runs/${run.id}`);
+    renderRun();
+    poll();
+  });
   const stop = $('#stopBtn');
   if (stop) stop.addEventListener('click', async () => {
     await api(`/api/runs/${run.id}/stop`, { method: 'POST' }).catch(() => {});
@@ -812,18 +830,28 @@ function renderRun() {
     await api(`/api/runs/${run.id}/continue`, { method: 'POST' }).catch(() => {});
     poll();
   });
+  const credAdd = $('#credAddField');
+  if (credAdd) credAdd.addEventListener('click', () => {
+    const holder = document.querySelector('.cred-fields');
+    if (!holder) return;
+    const index = holder.querySelectorAll('.cred-row').length;
+    holder.insertAdjacentHTML('beforeend', credRow({ key: '', label: '', widget: 'text' }, index));
+    const added = holder.querySelector('.cred-row:last-child .cred-label');
+    if (added) added.focus();
+  });
   const credGo = $('#credGo');
   if (credGo) credGo.addEventListener('click', async () => {
     const error = $('#credError');
     error.hidden = true;
+    const fields = collectCredFields();
+    if (!Object.keys(fields).length) {
+      error.textContent = 'Fill in at least one field.';
+      error.hidden = false;
+      return;
+    }
     credGo.disabled = true;
     credGo.textContent = 'Signing in…';
-    const payload = {
-      username: $('#credUser').value.trim(),
-      password: $('#credSecret').value,
-      code: (($('#credCode') || {}).value || '').trim(),
-      screen_code: !!(($('#credCode') || {}).value || '').trim() === false,
-    };
+    const payload = { fields, screen_code: true };
     try {
       const result = await api(`/api/runs/${run.id}/credentials`, {
         method: 'POST', body: JSON.stringify(payload),
@@ -938,28 +966,58 @@ function renderExploration(run) {
     </section>`;
 }
 
+function credFieldRows(req) {
+  const fields = ((req && req.form_fields) || []).slice();
+  const hasCode = fields.some((field) => field.widget === 'code');
+  // A code page usually comes after the identifier, so it is not on this page. Offer
+  // it only when the flow says a code is part of it, and say that plainly.
+  if (!hasCode && req && /code/i.test(req.asks_for || '')) {
+    fields.push({ key: 'code', label: 'One-time code', widget: 'code', placeholder: '' });
+  }
+  if (fields.length) return fields;
+  // Nothing readable on the page: the plainest pair that works anywhere.
+  return [
+    { key: 'username', label: 'Username or email', widget: 'text', placeholder: '' },
+    { key: 'password', label: 'Password', widget: 'password', placeholder: '' },
+  ];
+}
+
+function credRow(field, index) {
+  const widget = field.widget === 'password' ? 'password'
+    : field.widget === 'email' ? 'email'
+      : field.widget === 'tel' ? 'tel' : 'text';
+  const mode = field.widget === 'code' ? ' inputmode="numeric" autocomplete="one-time-code"' : '';
+  return `
+    <div class="cred-row" data-key="${esc(field.key || 'field-' + index)}">
+      <input class="cred-label" type="text" value="${esc(field.label || '')}"
+             aria-label="label for this field" spellcheck="false">
+      <input class="cred-value" type="${widget}"${mode} autocomplete="off" spellcheck="false"
+             placeholder="${esc(field.placeholder || '')}">
+    </div>`;
+}
+
 function renderCredentialRequest(run) {
   const req = run.credential_request;
   if (!req || run.status !== 'awaiting_credentials') return '';
-  const asksCode = /code/i.test(req.asks_for || '');
-  const asksPhone = /phone/i.test(req.asks_for || '');
+  const rows = credFieldRows(req);
   return `
     <section class="cred-panel">
       <h3>This site wants a sign-in</h3>
       <p>
-        The run found a sign-in page at <code>${esc(req.login_page || req.site)}</code> that asks
-        for ${esc(req.asks_for || 'a sign-in')}. ${esc(req.why || '')}
+        The run found a sign-in page at <code>${esc(req.login_page || req.site)}</code>.
+        These are the fields that page renders, labelled the way it labels them. Correct a
+        label or add a field if the page needs one we could not read.
       </p>
       <div class="cred-fields">
-        <label for="credUser">${asksPhone ? 'Phone number or email' : 'Username or email'}</label>
-        <input id="credUser" type="text" autocomplete="off" spellcheck="false">
-        <label for="credSecret">${asksCode ? 'Password <span class="opt">only if the site asks for one</span>' : 'Password'}</label>
-        <input id="credSecret" type="password" autocomplete="off">
-        ${asksCode ? '<label for="credCode">One-time code <span class="opt">leave empty if the site shows it on screen</span></label><input id="credCode" type="text" inputmode="numeric" autocomplete="off">' : ''}
+        ${rows.map(credRow).join('')}
+      </div>
+      <div class="cred-actions">
+        <button class="ghost small" type="button" id="credAddField">Add a field</button>
       </div>
       <p class="cred-note">
         Stored encrypted with this site's project, the same place the harness keeps any other
-        test credentials. It is never written to the run log and never sent back to this page.
+        test credentials. Never written to the run log, never sent back to this page.
+        ${req.asks_for ? `The page asks for ${esc(req.asks_for)}.` : ''}
       </p>
       <div class="cred-actions">
         <button class="primary small" type="button" id="credGo">Sign in and continue</button>
@@ -967,6 +1025,19 @@ function renderCredentialRequest(run) {
       </div>
       <p class="form-error" id="credError" hidden></p>
     </section>`;
+}
+
+function collectCredFields() {
+  const fields = {};
+  $$('.cred-row').forEach((row, index) => {
+    const label = (row.querySelector('.cred-label') || {}).value || '';
+    const value = (row.querySelector('.cred-value') || {}).value || '';
+    if (!String(value).trim()) return;
+    const key = row.dataset.key && !row.dataset.key.startsWith('field-')
+      ? row.dataset.key : (label || `field-${index + 1}`);
+    fields[key] = value;
+  });
+  return fields;
 }
 
 function renderCoverage(run) {

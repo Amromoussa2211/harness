@@ -52,9 +52,24 @@ const presets = {
           .filter((h) => h.text)
           .slice(0, 12);
         const forms = Array.from(document.forms).slice(0, 10).map((form, index) => {
+          const labelFor = (el) => {
+            const explicit = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+            const wrapping = el.closest('label');
+            const aria = el.getAttribute('aria-label');
+            const near = el.parentElement ? el.parentElement.querySelector('label') : null;
+            return text(explicit || wrapping || near || {}) || (aria || '');
+          };
           const fields = Array.from(form.querySelectorAll('input,textarea,select'))
-            .map((el) => `${el.tagName.toLowerCase()}:${el.name || el.id || el.type || ''}`)
-            .filter(Boolean)
+            .filter((el) => !['hidden', 'radio', 'checkbox', 'submit', 'button', 'file', 'range']
+              .includes((el.type || '').toLowerCase()))
+            .map((el) => ({
+              tag: el.tagName.toLowerCase(),
+              name: el.name || '',
+              id: el.id || '',
+              type: (el.type || '').toLowerCase(),
+              placeholder: el.placeholder || '',
+              label: labelFor(el).slice(0, 60),
+            }))
             .slice(0, 15);
           const purpose = (form.getAttribute('name') || form.id || form.getAttribute('action') || '')
             .toLowerCase();

@@ -720,11 +720,47 @@ def save_projects(data: dict) -> None:
 
 SIGN_IN_WORDS = ("login", "log-in", "signin", "sign-in", "auth", "account")
 
+FIELD_TYPE_HINTS = {
+    "password": "password", "email": "email", "tel": "tel", "phone": "tel",
+    "code": "code", "otp": "code", "number": "text", "text": "text",
+}
+
+
+def describe_sign_in_field(field: dict, index: int) -> dict:
+    """One row of the sign-in form, labelled the way the page labels it."""
+    name = str(field.get("name") or field.get("id") or "")
+    kind = str(field.get("type") or "").lower()
+    placeholder = str(field.get("placeholder") or "")
+    label = str(field.get("label") or "").strip() or placeholder
+    haystack = f"{name} {kind} {label} {placeholder}".lower()
+    if not label:
+        if "password" in haystack:
+            label = "Password"
+        elif any(word in haystack for word in ("code", "otp")):
+            label = "One-time code"
+        elif "phone" in haystack or kind == "tel":
+            label = "Phone number"
+        elif "email" in haystack or kind == "email":
+            label = "Email"
+        else:
+            label = f"Field {index + 1}" + (f" ({name})" if name else "")
+    if "password" in haystack:
+        widget = "password"
+    elif any(word in haystack for word in ("code", "otp")):
+        widget = "code"
+    elif kind in ("email", "tel"):
+        widget = kind
+    else:
+        widget = "text"
+    return {"key": name or f"field-{index + 1}", "label": label,
+            "placeholder": placeholder, "widget": widget, "type": kind}
+
 
 def auth_wall(crawl: dict) -> dict | None:
     """Does this site put its content behind a sign-in, and what does the form ask for?"""
     for flow in crawl.get("flows") or []:
-        fields = [str(field) for field in (flow.get("fields") or [])]
+        fields = [str(field.get("name") or field.get("type") or "") if isinstance(field, dict)
+                  else str(field) for field in (flow.get("fields") or [])]
         names = " ".join(fields).lower()
         page = str(flow.get("page") or "")
         looks_like_sign_in = any(word in page.lower() for word in SIGN_IN_WORDS)
@@ -733,9 +769,13 @@ def auth_wall(crawl: dict) -> dict | None:
         has_phone = "phone" in names or "tel" in names
         if has_password or (has_code and (has_phone or looks_like_sign_in)) or (
                 has_phone and looks_like_sign_in):
+            described = [describe_sign_in_field(field, index)
+                         for index, field in enumerate(flow.get("fields") or [])
+                         if isinstance(field, dict)]
             return {
                 "login_page": page,
                 "fields": fields,
+                "form_fields": described,
                 "kind": "password" if has_password else "code",
                 "asks_for": ("a password" if has_password
                              else "a phone number and a one-time code" if has_phone
@@ -779,7 +819,8 @@ def save_run_credentials(site: str, login_page: str, username: str, secret: str,
     return entry
 
 
-def attempt_login(project: dict, code: str = "", screen_code: bool = False) -> dict:
+def attempt_login(project: dict, code: str = "", screen_code: bool = False,
+                  fields: dict | None = None) -> dict:
     """Sign in once with the project's credentials and keep the session."""
     if not project or not project.get("secret"):
         return {}
@@ -794,6 +835,8 @@ def attempt_login(project: dict, code: str = "", screen_code: bool = False) -> d
         env["QA_LOGIN_CODE"] = code
     if screen_code:
         env["QA_LOGIN_SCREEN_CODE"] = "1"
+    if fields:
+        env["QA_LOGIN_FIELDS"] = json.dumps(fields)
     if project.get("base_url"):
         env["QA_LOGIN_URL"] = project["base_url"]
     try:
@@ -1789,6 +1832,7 @@ class Run:
                                 "login_page": wall["login_page"],
                                 "asks_for": wall["asks_for"],
                                 "fields": wall["fields"],
+                                "form_fields": wall.get("form_fields") or [],
                                 "why": ("The site has a sign-in page and this run has no "
                                         "credentials for it. Without them the pages behind "
                                         "it cannot be reached or tested."),
@@ -1857,7 +1901,8 @@ class Run:
         self.resume()
 
     def provide_credentials(self, username: str, password: str, code: str = "",
-                            screen_code: bool = False) -> dict:
+                            screen_code: bool = False,
+                            fields: dict | None = None) -> dict:
         """Store the sign-in details, use them once, then continue the run."""
         site = site_origin(self.state["input"].get("url") or "")
         wall = self.state.get("auth_wall") or {}
@@ -1868,7 +1913,7 @@ class Run:
         self.state["project_ref"] = {key: value for key, value in project.items()
                                      if key != "secret"}
         self.log("Signing in with the details just entered")
-        login = attempt_login(project, code=code, screen_code=screen_code)
+        login = attempt_login(project, code=code, screen_code=screen_code, fields=fields)
         self.state["login"] = login
         self.save()
         if not login.get("ok"):
@@ -2375,13 +2420,26 @@ class Handler(BaseHTTPRequestHandler):
                 password = body.get("password") or ""
                 code = (body.get("code") or "").strip()
                 screen_code = bool(body.get("screen_code"))
+                fields = body.get("fields") if isinstance(body.get("fields"), dict) else None
+                if fields:
+                    filled = {key: value for key, value in fields.items()
+                              if str(value or "").strip()}
+                    if not filled:
+                        self.send_json({"error": "fill in at least one field"}, 400)
+                        return
+                    username = username or next(iter(filled.values()), "")
+                    password = password or next((value for key, value in filled.items()
+                                                 if "pass" in key.lower()), "")
+                    code = code or next((value for key, value in filled.items()
+                                         if "code" in key.lower() or "otp" in key.lower()), "")
+                    screen_code = screen_code or not code
                 if not username or (not password and not code and not screen_code):
                     self.send_json({"error": "a username is needed, plus a password, a "
                                              "one-time code, or the site showing the code "
                                              "on screen"}, 400)
                     return
                 self.send_json(run.provide_credentials(username, password, code,
-                                                       screen_code))
+                                                       screen_code, fields))
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
                 run = load_run(path.split("/")[3])
                 if run and run.state["status"] == "awaiting_credentials":

@@ -126,10 +126,42 @@ function report(result) {
       }
       return false;
     }
+    // The panel sends whatever the sign-in page actually asked for, keyed by the
+    // name/id of each control. Fill those first, in the page's own terms.
+    let supplied = {};
+    try {
+      supplied = JSON.parse(process.env.QA_LOGIN_FIELDS || '{}') || {};
+    } catch (error) {
+      supplied = {};
+    }
+    const isCodeKey = (key) => /code|otp/i.test(key);
+    const fillByKey = async (key, value) => {
+      const safe = String(key).replace(/"/g, '');
+      const candidates = [
+        `input[name="${safe}"]`, `input[id="${safe}"]`, `textarea[name="${safe}"]`,
+        `select[name="${safe}"]`, `input[placeholder*="${safe}" i]`,
+        `input[aria-label*="${safe}" i]`,
+      ];
+      for (const selector of candidates) {
+        const field = page.locator(selector).first();
+        if (await field.count()) {
+          await field.fill(value).catch(async () => { await field.selectOption(value).catch(() => {}); });
+          return true;
+        }
+      }
+      return false;
+    };
+    let filledCount = 0;
+    for (const [key, value] of Object.entries(supplied)) {
+      if (!value || isCodeKey(key)) continue;
+      if (await fillByKey(key, value)) filledCount += 1;
+    }
     const userField = identifierField;
-    if (await userField.count() > 0) await userField.fill(username);
+    if (!filledCount && await userField.count() > 0) await userField.fill(username);
     if (hasPassword) {
-      await passwordField.fill(password);
+      if (!Object.keys(supplied).some((key) => /pass/i.test(key))) {
+        await passwordField.fill(password);
+      }
       await passwordField.press('Enter');
     } else {
       // A code flow: send the identifier first, then submit the code it shows.
@@ -137,7 +169,10 @@ function report(result) {
       if (await sendButton.count() > 0) await sendButton.click();
       await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
       await page.waitForTimeout(3000);
-      const codeValue = code || (await codeFromScreen(username));
+      const suppliedCode = Object.entries(supplied)
+        .find(([key]) => isCodeKey(key));
+      const codeValue = code || (suppliedCode && suppliedCode[1])
+        || (await codeFromScreen(username));
       if (!codeValue) {
         report({ ok: false, needs_code: true,
           reason: 'the site asked for a code and none could be read from the page' });
