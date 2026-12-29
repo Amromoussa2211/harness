@@ -43,6 +43,16 @@ def _stage_status(root: Path, story_id: str) -> dict:
         return {}
 
 
+def _shorten(value: str, story_id: str) -> str:
+    """A path as the run sees it: relative to the run folder, never absolute."""
+    text = str(value)
+    text = re.sub(r"(?:/[\w.\-]+)*/shared-state/" + re.escape(story_id) + "/", "", text)
+    text = text.replace(f"shared-state/{story_id}/", "")
+    if text.startswith("/"):
+        return Path(text).name
+    return text
+
+
 def _fmt_list(items: list[str], empty: str) -> list[str]:
     return [f"- {item}" for item in items] if items else [f"- {empty}"]
 
@@ -84,19 +94,26 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
     add(f"**Story:** {story_id}")
     add(f"**Report written:** {status.get('updated_at') or status.get('created_at') or ''}")
     recorded = status.get("overall_status", "unknown")
+    before_report = [name for name in all_stages if name != "final-report"]
     finished = all((stages.get(name) or {}).get("status") in ("completed", "skipped")
-                   for name in all_stages)
-    if finished:
-        add("**Overall status:** all fourteen stages completed")
+                   for name in before_report)
+    no_model = not modelled
+    if finished and no_model:
+        add(f"**Status:** the run completed all {len(before_report)} stages plus this "
+            "report, on deterministic tools only, because no model answered "
+            "(the free-model daily quota is used up).")
+    elif finished:
+        add(f"**Status:** the run completed all {len(before_report)} stages plus this "
+            f"report. {len(modelled)} stage(s) had a model answer; the rest ran on their "
+            "deterministic tools.")
     else:
-        add(f"**Overall status:** {recorded} (the harness records a run as partial "
-            "until every stage, including the optional model-assisted ones, has run)")
+        add(f"**Status:** {recorded}. The stage-by-stage section below says which stage "
+            "did not complete and why.")
     add("")
 
     # 1. Summary -------------------------------------------------------------
     add("## 1. What this run did")
     add("")
-    before_report = [name for name in all_stages if name != "final-report"]
     done = [name for name in before_report
             if (stages.get(name) or {}).get("status") in ("completed", "skipped")]
     add(f"- **Stages completed:** {len(done)} of {len(before_report)} "
@@ -175,7 +192,7 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
 
         artifact = (info.get("artifacts") or [None])[0] or ""
         if artifact:
-            add(f"- **Artifact:** `{artifact}`")
+            add(f"- **Artifact:** `{_shorten(artifact, story_id)}`")
         elif info.get("blocked_reason") or info.get("failed_reason"):
             add(f"- **Reason:** {info.get('blocked_reason') or info.get('failed_reason')}")
         add("")
@@ -215,10 +232,12 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
                 add("")
                 for number, step in enumerate(step_list, start=1):
                     if isinstance(step, dict):
-                        add(f"{number}. `{step.get('action', 'step')}` — "
-                            f"{str(step.get('detail', ''))[:200]}")
+                        detail = _shorten(step.get("detail", ""), story_id)
+                        if str(step.get("action")) == "screenshot":
+                            detail = Path(str(step.get("detail", ""))).name
+                        add(f"{number}. `{step.get('action', 'step')}` — {detail[:200]}")
                     else:
-                        add(f"{number}. {str(step)[:200]}")
+                        add(f"{number}. {_shorten(step, story_id)[:200]}")
                 add("")
             assertion_list = test.get("assertions") or []
             if assertion_list:
@@ -278,10 +297,10 @@ def build(root: Path, story_id: str, project_name: str, story_source: str = "") 
     for name in config.known_stages():
         info = stages.get(name) or {}
         for artifact in (info.get("artifacts") or [])[:3]:
-            add(f"- `{artifact}`")
+            add(f"- `{_shorten(artifact, story_id)}`")
     record_files = sorted((root / "shared-state" / story_id / "stages").glob("*.json"))
     if record_files:
-        add(f"- Stage records: `shared-state/{story_id}/stages/` "
+        add(f"- Stage records: `stages/` in the run folder "
             f"({len(record_files)} file(s))")
     add("")
 
