@@ -37,6 +37,7 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -101,6 +102,106 @@ STAGE_LOCK = threading.Lock()
 # spec into that directory, runs it and deletes it, so two runs at once would
 # overwrite each other's spec. Runs queue here and report "queued".
 RUN_QUEUE = threading.Lock()
+
+
+# ── TLS: a Python without CA certificates poisons every stage ────────────────
+#
+# python.org's macOS installer ships without a CA bundle, so every https call
+# fails with CERTIFICATE_VERIFY_FAILED and the run dies quietly: intake, the
+# model calls and the execution stage all at once. If certifi is installed we
+# point OpenSSL at it, and either way the UI says what is wrong in plain words.
+
+CERTIFI_PATH = ""
+TLS_PROBE = {"at": 0.0, "ok": None, "detail": "", "fix": ""}
+
+
+def _install_certifi() -> str:
+    """Use certifi's bundle when nothing else has been chosen."""
+    global CERTIFI_PATH
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
+        return ""
+    try:
+        import certifi
+    except ImportError:
+        return ""
+    CERTIFI_PATH = certifi.where()
+    os.environ.setdefault("SSL_CERT_FILE", CERTIFI_PATH)
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", CERTIFI_PATH)
+    try:
+        ssl._create_default_https_context = lambda: ssl.create_default_context(  # noqa: SLF001
+            cafile=CERTIFI_PATH)
+    except (AttributeError, ssl.SSLError):
+        pass
+    return CERTIFI_PATH
+
+
+_install_certifi()
+
+
+TLS_FIX = ("This Python has no CA certificates. Install them with `pip install certifi` "
+           "(the app then uses them automatically), or run "
+           "`/Applications/Python 3.x/Install Certificates.command` if Python came from "
+           "python.org, or export SSL_CERT_FILE to a bundle you trust.")
+
+
+def is_tls_trust_error(exc: BaseException | None) -> bool:
+    """Is this the "no CA certificates" failure rather than a network problem?"""
+    seen: list[BaseException] = []
+    while exc is not None and exc not in seen and len(seen) < 5:
+        seen.append(exc)
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        text = f"{exc}".lower()
+        if ("certificate_verify_failed" in text or "no certificate or crl found" in text
+                or "unable to get local issuer certificate" in text
+                or "self-signed certificate in certificate chain" in text):
+            return True
+        exc = getattr(exc, "reason", None) or getattr(exc, "__cause__", None)
+    return False
+
+
+def tls_probe(force: bool = False) -> dict:
+    """One cheap https request with verification on, cached for a few minutes."""
+    if not force and TLS_PROBE["ok"] is not None and time.time() - TLS_PROBE["at"] < 300:
+        return dict(TLS_PROBE)
+    url = "https://openrouter.ai/api/v1/models"
+    if os.environ.get("QA_FORCE_TLS_FAILURE"):
+        # Test seam: show the warning on a machine whose certificates are fine.
+        result = {"at": time.time(), "ok": False, "detail": "forced by QA_FORCE_TLS_FAILURE",
+                  "fix": TLS_FIX, "certifi": CERTIFI_PATH}
+        TLS_PROBE.clear()
+        TLS_PROBE.update(result)
+        return dict(result)
+    request = urllib.request.Request(url, headers={"User-Agent": "QA-Harness-UI/1.0"})
+    result = {"at": time.time(), "ok": True, "detail": "", "fix": "", "certifi": CERTIFI_PATH}
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            response.read(1)
+    except ssl.SSLError as exc:
+        if not is_tls_trust_error(exc):
+            result.update({"ok": None, "detail": str(exc)})
+            TLS_PROBE.clear()
+            TLS_PROBE.update(result)
+            return dict(result)
+        result.update({
+            "ok": False,
+            "detail": str(exc),
+            "fix": TLS_FIX,
+        })
+    except urllib.error.URLError as exc:
+        if is_tls_trust_error(exc):
+            result.update({
+                "ok": False,
+                "detail": str(exc.reason),
+                "fix": TLS_FIX,
+            })
+        else:
+            result.update({"ok": None, "detail": str(exc.reason)})   # network, not TLS
+    except (TimeoutError, OSError) as exc:
+        result.update({"ok": None, "detail": str(exc)})
+    TLS_PROBE.clear()
+    TLS_PROBE.update(result)
+    return dict(result)
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -458,7 +559,25 @@ def fetch_site(url: str, timeout: int = 20, user_agent: str = "") -> dict:
         result["error"] = f"Could not reach the site: {exc.reason}."
         result["elapsed_ms"] = int((time.time() - started) * 1000)
         return result
+    except ssl.SSLError as exc:
+        if not is_tls_trust_error(exc):
+            result["error"] = f"Could not reach the site: {exc}."
+            result["elapsed_ms"] = int((time.time() - started) * 1000)
+            return result
+        probe = tls_probe(force=True)
+        result["error"] = ("Site intake could not verify the https certificate. "
+                           + (probe.get("fix") or ""))
+        result["tls_failure"] = True
+        result["elapsed_ms"] = int((time.time() - started) * 1000)
+        return result
     except (TimeoutError, OSError) as exc:
+        if is_tls_trust_error(exc):
+            probe = tls_probe(force=True)
+            result["error"] = ("Site intake could not verify the https certificate. "
+                               + (probe.get("fix") or ""))
+            result["tls_failure"] = True
+            result["elapsed_ms"] = int((time.time() - started) * 1000)
+            return result
         result["error"] = f"Could not reach the site: {exc}."
         result["elapsed_ms"] = int((time.time() - started) * 1000)
         return result
@@ -1465,8 +1584,12 @@ class Run:
         settings = load_settings()
         try:
             project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
+            env = harness_env(settings, project)
+            evidence = STORY_ROOT / self.state["story_id"] / "evidence"
+            evidence.mkdir(parents=True, exist_ok=True)
+            env["QA_EVIDENCE_DIR"] = str(evidence)
             proc = subprocess.run(
-                cmd, cwd=str(ROOT), env=harness_env(settings, project),
+                cmd, cwd=str(ROOT), env=env,
                 capture_output=True, text=True, timeout=900,
             )
         except subprocess.TimeoutExpired:
@@ -2090,6 +2213,7 @@ def health() -> dict:
         "integrations": integrations_view(),
         "device": settings.get("device", "desktop"),
         "native": adb_status(),
+        "tls": tls_probe(),
         "execution_ready": bool(npx and playwright_pkg),
     }
 
@@ -2101,6 +2225,9 @@ def main() -> None:
     args = parser.parse_args()
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    probe = tls_probe(force=True)
+    if probe.get("ok") is False:
+        print("WARNING: " + probe.get("fix", "TLS verification failed."), file=sys.stderr)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"QA Harness UI on http://{args.host}:{args.port}")
     print(f"harness root: {ROOT}")

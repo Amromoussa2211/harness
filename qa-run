@@ -4191,6 +4191,19 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "",
         "const { test: pw_test, expect } = require('@playwright/test');",
         "",
+        "// Evidence on failure: a failing test must still leave a picture behind.",
+        "pw_test.afterEach(async ({ page }, testInfo) => {",
+        "  if (testInfo.status === 'passed' || testInfo.status === 'skipped') return;",
+        "  const fs = require('fs');",
+        "  const dir = process.env.QA_EVIDENCE_DIR || 'screenshots';",
+        "  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}",
+        "  const safe = String(testInfo.title).replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 60);",
+        "  try {",
+        "    await page.screenshot({ path: `${dir}/${safe}-fail.png`, fullPage: true });",
+        "    await testInfo.attach('failure-screenshot', { path: `${dir}/${safe}-fail.png`, contentType: 'image/png' });",
+        "  } catch (e) { console.log('screenshot on failure failed:', e.message); }",
+        "});",
+        "",
         "pw_test.beforeEach(async ({ context }) => {",
         "  if (NETWORK_CAPTURE_ENABLED) global.__networkCapture = setupNetworkCapture(context);",
         "});",
@@ -5385,6 +5398,26 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
 
     if spec_artifact:
         exec_lines.append(f"- Playwright spec: {spec_artifact}")
+
+    # Failure screenshots: list the files that actually exist, so a reader can
+    # open them without digging through the Playwright output.
+    evidence_dir = Path(os.environ.get("QA_EVIDENCE_DIR") or "screenshots")
+    if evidence_dir.is_dir():
+        shots = sorted(evidence_dir.glob("*-fail.png"))
+        if shots:
+            try:
+                shown_dir = evidence_dir.resolve().relative_to(Path.cwd().resolve())
+            except Exception:
+                shown_dir = evidence_dir
+            exec_lines.append(
+                f"- Failure screenshots ({len(shots)}) in {shown_dir}:"
+            )
+            for s in shots:
+                try:
+                    shown = s.resolve().relative_to(Path.cwd().resolve())
+                except Exception:
+                    shown = s
+                exec_lines.append(f"  - {shown}")
 
     exec_lines.extend([
         "",

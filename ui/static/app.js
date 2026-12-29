@@ -162,6 +162,11 @@ function renderHealth() {
     h.execution_ready ? 'playwright ready' : 'playwright not installed'}</span>`);
   if (h.browser) chips.push(`<span class="chip ok"><span class="dot"></span>${esc(h.browser)}</span>`);
   chips.push(`<span class="chip ${h.k6 ? 'ok' : ''}"><span class="dot"></span>${h.k6 ? 'k6' : 'no k6'}</span>`);
+  const tls = h.tls || {};
+  if (tls.ok === false) {
+    chips.push(`<span class="chip bad" title="${esc(tls.fix || '')}">⚠ no CA certificates</span>`);
+  }
+  renderTlsBanner(tls);
   const native = h.native || { ready: false, reason: '' };
   chips.push(`<span class="chip ${native.ready ? 'ok' : 'muted'}" title="${esc(native.reason || '')}">${
     native.ready ? '<span class="dot"></span>android device ready' : '<span class="dot"></span>no android device'}</span>`);
@@ -174,6 +179,20 @@ function renderHealth() {
       esc(info.label || name)} ${info.connected ? 'connected' : 'not connected'}</span>`);
   });
   $('#healthChips').innerHTML = chips.join('');
+}
+
+function renderTlsBanner(tls) {
+  const banner = document.getElementById('tlsBanner');
+  if (!banner) return;
+  if (tls && tls.ok === false) {
+    banner.hidden = false;
+    banner.innerHTML = `<strong>This Python has no CA certificates.</strong>
+      Every https request will fail with CERTIFICATE_VERIFY_FAILED — site intake, the model
+      calls and the execution stage — so a run finishes with nothing usable.
+      <span class="tls-fix">${esc(tls.fix || '')}</span>`;
+  } else {
+    banner.hidden = true;
+  }
 }
 
 function renderSettings() {
