@@ -23,7 +23,10 @@ module.exports = defineConfig({
   testIgnore: ['node_modules/**', 'runs/**'],
   timeout: 45000,
   retries: 0,
-  workers: 1,
+  // A run of many pages can go in parallel: each test opens its own page and only
+  // reads. Without fullyParallel, tests in one file run serially whatever workers say.
+  fullyParallel: true,
+  workers: Number(process.env.QA_WORKERS || 1),
   reporter: [['line']],
   use: {
     ...preset,

@@ -1,0 +1,32 @@
+# Models for the harness agents.
+#
+# Every agent can have its own provider and model. Resolution order for one
+# stage, first value that is set wins:
+#   1. AGENT_MODEL_<STAGE> environment variable, e.g. AGENT_MODEL_TEST_DESIGN
+#   2. stages.<stage>.model below
+#   3. models.<role> below
+#   4. AGENT_MODEL_<ROLE> environment variable, e.g. AGENT_MODEL_STRONG
+#   5. AI_MODEL (whatever the run was started with)
+#
+# An empty model means "whatever the run already uses". The harness never
+# invents a model id: if nothing resolves, the agent runs its deterministic
+# tools and the stage record says a model was not available and why.
+
+provider: inherit            # inherit | openrouter | local | openai-compatible
+temperature: 0.2
+max_tokens: 900
+timeout_s: 120
+max_attempts: 2              # how many times the orchestrator may send a stage back
+
+models:
+  strong: ""                 # the orchestrator and the reviewer
+  cheap: ""                  # the fourteen stage agents
+
+# Per-stage overrides, all optional.
+stages:
+  review:
+    max_tokens: 1200
+  final-report:
+    max_tokens: 1400
+  execution:
+    temperature: 0.0

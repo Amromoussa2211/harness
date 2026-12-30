@@ -626,7 +626,7 @@ button.primary.danger:hover { background: #a83226; }
 .cred-panel h3 { margin: 0 0 8px; font-size: 15px; }
 .cred-panel p { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
 .cred-panel code { color: var(--text); }
-.cred-fields { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 8px 12px; align-items: center; margin-bottom: 10px; }
+.cred-fields { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
 .cred-fields label { font-size: 12px; color: var(--muted); }
 .cred-fields input { width: 100%; }
 .cred-fields .opt { color: var(--faint); }
@@ -643,3 +643,8 @@ button.primary.danger:hover { background: #a83226; }
 .coverage-limits { margin-top: 10px; font-size: 12px; color: var(--muted); }
 .coverage-limits span { text-transform: uppercase; letter-spacing: .06em; font-size: 10px; color: var(--faint); }
 .coverage-limits ul { margin: 4px 0 0; padding-left: 18px; }
+
+/* one row per field the sign-in page renders */
+.cred-row { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 10px; align-items: center; }
+.cred-row .cred-label { font-size: 12px; color: var(--muted); }
+.cred-row .cred-value { width: 100%; }

@@ -488,6 +488,22 @@ class PlaywrightAgent:
         # Parse test results from stdout if available
         test_results = self._parse_playwright_output(raw.get("stdout", ""))
 
+        # The spec writes one record per test as it finishes. Those records are the
+        # per-test truth; the runner's own text is only a fallback, because its
+        # wording changes between Playwright versions and a suite that exits
+        # non-zero would otherwise label every test failed.
+        recorded: dict[str, dict] = {}
+        evidence_dir = os.environ.get("QA_EVIDENCE_DIR") or ""
+        if evidence_dir and Path(evidence_dir).is_dir():
+            for path in sorted(Path(evidence_dir).glob("qa-results*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for record in (data.get("tests") or []):
+                    if isinstance(record, dict) and record.get("id"):
+                        recorded[str(record["id"])] = record
+
         # Suite-level verdict. A scenario with no per-test record must never be
         # reported as passed on its own: the command's exit code decides.
         combined = (raw.get("stdout", "") or "") + "\n" + (raw.get("stderr", "") or "")
@@ -507,6 +523,24 @@ class PlaywrightAgent:
         for scenario in scenarios:
             sid = scenario.get("id", "")
             sname = scenario.get("name", "")
+            record = recorded.get(sid)
+            if record is not None:
+                rec_status = str(record.get("status") or "failed")
+                results.append(ExecutionResult(
+                    status=rec_status if rec_status in ("passed", "failed", "skipped") else "failed",
+                    command=cmd,
+                    scenario_id=sid,
+                    scenario_name=sname,
+                    exit_code=0 if rec_status in ("passed", "skipped") else 1,
+                    duration=round(float(record.get("durationMs") or 0) / 1000.0, 2),
+                    stdout="",
+                    stderr=str(record.get("error") or "")[:500],
+                    artifacts=[record["screenshot"]] if record.get("screenshot") else [],
+                    errors=[str(record.get("error"))[:300]] if record.get("error") else [],
+                    classification="SAFE",
+                    working_directory=str(self.target_path),
+                ))
+                continue
             matched = test_results.get(sid) or test_results.get(sname) or next(
                 (v for k, v in test_results.items() if sid in k or sname in k), None
             )

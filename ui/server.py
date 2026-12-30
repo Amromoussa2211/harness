@@ -720,11 +720,47 @@ def save_projects(data: dict) -> None:
 
 SIGN_IN_WORDS = ("login", "log-in", "signin", "sign-in", "auth", "account")
 
+FIELD_TYPE_HINTS = {
+    "password": "password", "email": "email", "tel": "tel", "phone": "tel",
+    "code": "code", "otp": "code", "number": "text", "text": "text",
+}
+
+
+def describe_sign_in_field(field: dict, index: int) -> dict:
+    """One row of the sign-in form, labelled the way the page labels it."""
+    name = str(field.get("name") or field.get("id") or "")
+    kind = str(field.get("type") or "").lower()
+    placeholder = str(field.get("placeholder") or "")
+    label = str(field.get("label") or "").strip() or placeholder
+    haystack = f"{name} {kind} {label} {placeholder}".lower()
+    if not label:
+        if "password" in haystack:
+            label = "Password"
+        elif any(word in haystack for word in ("code", "otp")):
+            label = "One-time code"
+        elif "phone" in haystack or kind == "tel":
+            label = "Phone number"
+        elif "email" in haystack or kind == "email":
+            label = "Email"
+        else:
+            label = f"Field {index + 1}" + (f" ({name})" if name else "")
+    if "password" in haystack:
+        widget = "password"
+    elif any(word in haystack for word in ("code", "otp")):
+        widget = "code"
+    elif kind in ("email", "tel"):
+        widget = kind
+    else:
+        widget = "text"
+    return {"key": name or f"field-{index + 1}", "label": label,
+            "placeholder": placeholder, "widget": widget, "type": kind}
+
 
 def auth_wall(crawl: dict) -> dict | None:
     """Does this site put its content behind a sign-in, and what does the form ask for?"""
     for flow in crawl.get("flows") or []:
-        fields = [str(field) for field in (flow.get("fields") or [])]
+        fields = [str(field.get("name") or field.get("type") or "") if isinstance(field, dict)
+                  else str(field) for field in (flow.get("fields") or [])]
         names = " ".join(fields).lower()
         page = str(flow.get("page") or "")
         looks_like_sign_in = any(word in page.lower() for word in SIGN_IN_WORDS)
@@ -733,9 +769,13 @@ def auth_wall(crawl: dict) -> dict | None:
         has_phone = "phone" in names or "tel" in names
         if has_password or (has_code and (has_phone or looks_like_sign_in)) or (
                 has_phone and looks_like_sign_in):
+            described = [describe_sign_in_field(field, index)
+                         for index, field in enumerate(flow.get("fields") or [])
+                         if isinstance(field, dict)]
             return {
                 "login_page": page,
                 "fields": fields,
+                "form_fields": described,
                 "kind": "password" if has_password else "code",
                 "asks_for": ("a password" if has_password
                              else "a phone number and a one-time code" if has_phone
@@ -779,7 +819,8 @@ def save_run_credentials(site: str, login_page: str, username: str, secret: str,
     return entry
 
 
-def attempt_login(project: dict, code: str = "", screen_code: bool = False) -> dict:
+def attempt_login(project: dict, code: str = "", screen_code: bool = False,
+                  fields: dict | None = None) -> dict:
     """Sign in once with the project's credentials and keep the session."""
     if not project or not project.get("secret"):
         return {}
@@ -794,6 +835,8 @@ def attempt_login(project: dict, code: str = "", screen_code: bool = False) -> d
         env["QA_LOGIN_CODE"] = code
     if screen_code:
         env["QA_LOGIN_SCREEN_CODE"] = "1"
+    if fields:
+        env["QA_LOGIN_FIELDS"] = json.dumps(fields)
     if project.get("base_url"):
         env["QA_LOGIN_URL"] = project["base_url"]
     try:
@@ -1144,6 +1187,11 @@ def same_site(a: str, b: str) -> bool:
     return pa.netloc == pb.netloc
 
 
+# A signed-in crawl goes deeper than the public one: the portal's own sections are
+# only reachable with a session, and they are what the run is for.
+SIGNED_IN_MAX_PAGES = 20
+
+
 def render_crawl(url: str, device: str = "desktop", max_pages: int = 6) -> dict | None:
     """Crawl through a real browser, so a JavaScript app is not read as empty."""
     node = shutil.which("node")
@@ -1285,7 +1333,10 @@ def expand_stories(stories: list[dict], crawl: dict) -> tuple[list[dict], dict]:
         if not page.get("ok") or not url:
             continue
         label = _page_label(url)
-        headings = page.get("headings") or []
+        # render.js reports headings as objects; the urllib fallback reports strings.
+        headings = [h.get("text") if isinstance(h, dict) else str(h)
+                    for h in (page.get("headings") or [])]
+        headings = [h for h in headings if h]
         if headings and not taken(f"{label} shows its heading"):
             stories.append({
                 "id": "", "priority": "P2",
@@ -1730,6 +1781,17 @@ class Run:
         (project_dir / "stories").mkdir(parents=True, exist_ok=True)
         (project_dir / "project.yaml").write_text(build_project_yaml(self.state), encoding="utf-8")
         self.story_path.write_text(build_story(self.state), encoding="utf-8")
+        # The crawl is an artifact of the run, not only a UI detail: every stage
+        # agent reads it so the pipeline can talk about the site's own pages.
+        crawl = self.state.get("crawl") or {}
+        if crawl:
+            state_dir = STORY_ROOT / self.state["story_id"]
+            state_dir.mkdir(parents=True, exist_ok=True)
+            write_json(state_dir / "crawl.json", {
+                **crawl,
+                "signed_in": bool(self.state.get("login", {}).get("ok")),
+                "run_id": self.id,
+            })
 
     # -- driving qa-run ------------------------------------------------------
     def start(self) -> None:
@@ -1789,6 +1851,7 @@ class Run:
                                 "login_page": wall["login_page"],
                                 "asks_for": wall["asks_for"],
                                 "fields": wall["fields"],
+                                "form_fields": wall.get("form_fields") or [],
                                 "why": ("The site has a sign-in page and this run has no "
                                         "credentials for it. Without them the pages behind "
                                         "it cannot be reached or tested."),
@@ -1843,6 +1906,41 @@ class Run:
                 self.log(f"Run failed: {exc}")
                 self.set_status("failed", str(exc))
 
+    def crawl_signed_in(self) -> None:
+        """Walk the application as the signed-in user, and derive the stories from it.
+
+        A public crawl sees the marketing pages. Everything worth testing is behind
+        the sign-in, so after a successful login the run crawls again with the saved
+        session and merges what it found into the same crawl.
+        """
+        if self.state.get("kind") != "url":
+            return
+        start = (self.state.get("input") or {}).get("url") or ""
+        if not start:
+            return
+        preset = DEVICES.get(self.state["input"].get("device") or "desktop", DEVICES["desktop"])
+        self.log("Exploring as the signed-in user")
+        try:
+            signed_in = crawl_site(start, preset["user_agent"],
+                                   device=self.state["input"].get("device") or "desktop",
+                                   max_pages=SIGNED_IN_MAX_PAGES)
+        except Exception as exc:  # a failed second crawl must not lose the first
+            self.log(f"Signed-in crawl failed: {exc}")
+            return
+        if not signed_in or not signed_in.get("pages"):
+            self.log("Signed-in crawl found no pages; keeping the public crawl")
+            return
+        before = self.state.get("crawl") or {}
+        merged = merge_crawls(before, signed_in) if before else signed_in
+        merged["signed_in"] = True
+        self.state["crawl"] = merged
+        self.state["stories"], self.state["coverage"] = expand_stories(
+            derive_stories(merged), merged)
+        self.log(f"Signed-in crawl reached {len(signed_in.get('pages') or [])} page(s); "
+                 f"{len(merged.get('pages') or [])} in total, "
+                 f"{len(self.state['stories'])} stories derived")
+        self.save()
+
     def resume_without_credentials(self) -> None:
         """Carry on without signing in, and say what that leaves untested."""
         wall = self.state.get("auth_wall") or {}
@@ -1857,7 +1955,8 @@ class Run:
         self.resume()
 
     def provide_credentials(self, username: str, password: str, code: str = "",
-                            screen_code: bool = False) -> dict:
+                            screen_code: bool = False,
+                            fields: dict | None = None) -> dict:
         """Store the sign-in details, use them once, then continue the run."""
         site = site_origin(self.state["input"].get("url") or "")
         wall = self.state.get("auth_wall") or {}
@@ -1868,7 +1967,7 @@ class Run:
         self.state["project_ref"] = {key: value for key, value in project.items()
                                      if key != "secret"}
         self.log("Signing in with the details just entered")
-        login = attempt_login(project, code=code, screen_code=screen_code)
+        login = attempt_login(project, code=code, screen_code=screen_code, fields=fields)
         self.state["login"] = login
         self.save()
         if not login.get("ok"):
@@ -1909,7 +2008,6 @@ class Run:
         if self.state["status"] in ("awaiting_confirmation", "awaiting_credentials"):
             self.state["error"] = ""
         self.state["credential_request"] = None
-        self.write_inputs()
         project = project_by_id((self.state.get("input") or {}).get("project_id") or "")
         if project and project.get("secret"):
             self.log("Signing in with the project's saved credentials")
@@ -1918,6 +2016,9 @@ class Run:
             self.log("Sign-in: " + ("worked - " if login.get("ok") else "failed - ")
                      + str(login.get("reason", "")))
             self.save()
+            if login.get("ok"):
+                self.crawl_signed_in()
+        self.write_inputs()
         self.set_status("running")
         self.log(f"Story {self.state['story_id']} · mode {self.state['mode']}")
         stages = workflow_stages()
@@ -1967,6 +2068,16 @@ class Run:
                 cmd, cwd=str(ROOT), env=env,
                 capture_output=True, text=True, timeout=900,
             )
+            # The spec writes a picture for every test it runs; keep the passing ones
+            # with the run's evidence so a report can show what was actually seen.
+            pass_shots = WORKSPACE_DIR / "screenshots"
+            if pass_shots.is_dir():
+                for shot in pass_shots.glob("*-pass.png"):
+                    target = evidence / shot.name
+                    try:
+                        shutil.copyfile(shot, target)
+                    except OSError:
+                        pass
         except subprocess.TimeoutExpired:
             return 1, "", "qa-run timed out after 900 seconds"
         out, err = proc.stdout or "", proc.stderr or ""
@@ -2375,13 +2486,26 @@ class Handler(BaseHTTPRequestHandler):
                 password = body.get("password") or ""
                 code = (body.get("code") or "").strip()
                 screen_code = bool(body.get("screen_code"))
+                fields = body.get("fields") if isinstance(body.get("fields"), dict) else None
+                if fields:
+                    filled = {key: value for key, value in fields.items()
+                              if str(value or "").strip()}
+                    if not filled:
+                        self.send_json({"error": "fill in at least one field"}, 400)
+                        return
+                    username = username or next(iter(filled.values()), "")
+                    password = password or next((value for key, value in filled.items()
+                                                 if "pass" in key.lower()), "")
+                    code = code or next((value for key, value in filled.items()
+                                         if "code" in key.lower() or "otp" in key.lower()), "")
+                    screen_code = screen_code or not code
                 if not username or (not password and not code and not screen_code):
                     self.send_json({"error": "a username is needed, plus a password, a "
                                              "one-time code, or the site showing the code "
                                              "on screen"}, 400)
                     return
                 self.send_json(run.provide_credentials(username, password, code,
-                                                       screen_code))
+                                                       screen_code, fields))
             elif path.startswith("/api/runs/") and path.endswith("/continue"):
                 run = load_run(path.split("/")[3])
                 if run and run.state["status"] == "awaiting_credentials":
