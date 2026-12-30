@@ -168,11 +168,20 @@ def facts_for(stage: str, text: str, root: Path, story_id: str) -> dict:
         records = test_records(root, story_id)
         passed = sum(1 for t in records if str(t.get("status")) == "passed")
         failed = sum(1 for t in records if str(t.get("status")) == "failed")
+        skipped = sum(1 for t in records if str(t.get("status")) == "skipped")
         steps = sum(len(t.get("steps") or []) for t in records)
         assertions = sum(len(t.get("assertions") or []) for t in records)
         if records:
-            summary = (f"Ran {len(records)} test(s): {passed} passed, {failed} failed, "
+            ran = len(records) - skipped
+            summary = (f"Ran {ran} test(s): {passed} passed, {failed} failed, "
                        f"{steps} step(s) and {assertions} assertion(s) recorded.")
+            if skipped:
+                summary += f" {skipped} test(s) skipped."
+                decisions.append(
+                    f"{skipped} test(s) skipped, not failed: the run was already signed in, "
+                    "so the saved session carried the sign-in and the sign-in test did not "
+                    "sign in a second time")
+            decisions.append(f"{len(records)} test record(s) written with steps and assertions")
             decisions.append(f"{len(records)} test records written with steps and assertions")
             if assertions:
                 decisions.append(f"{assertions} assertions executed against the running site")

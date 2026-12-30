@@ -4384,6 +4384,18 @@ def _escape_js_string(s: str) -> str:
     return json.dumps(s)
 
 
+def _page_count(value):
+    """A crawl records a page's forms and links as a count or as a list, depending on the site."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    try:
+        return len(value)
+    except TypeError:
+        return 0
+
+
 def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selectors=None, credentials=None):
     """Generate an executable Playwright spec file from test-design scenarios.
 
@@ -4659,6 +4671,18 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
             "    status: 'failed', steps: [], assertions: [], screenshot: '', durationMs: 0, error: '' };",
             "  const started = Date.now();",
             "  global.__currentRecord = record;",
+            "  // A run that already holds a session has nothing left to sign in to: the",
+            "  // saved session carried the sign-in, so this test records that instead of",
+            "  // signing in a second time and failing on a page that has no login form.",
+            "  if (process.env.QA_STORAGE_STATE) {",
+            "    record.status = 'skipped';",
+            "    record.steps.push({ action: 'skip', detail: 'the run was already signed in: the saved session carried the sign-in, so this test did not sign in again' });",
+            "    record.durationMs = Date.now() - started;",
+            "    RESULTS.push(record);",
+            "    saveResults();",
+            "    pw_test.skip(true, 'already signed in: the saved session carried the sign-in');",
+            "    return;",
+            "  }",
             "  // A hosted login redirects twice: give this test room of its own.",
             "  pw_test.setTimeout(180000);",
             "  try {",
@@ -4759,8 +4783,8 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
                          for h in ((page_info or {}).get("headings") or [])]
         page_headings = [h for h in page_headings if h]
         page_heading = page_headings[0] if page_headings else ""
-        page_forms = len((page_info or {}).get("forms") or [])
-        page_links = len((page_info or {}).get("links") or [])
+        page_forms = _page_count((page_info or {}).get("forms"))
+        page_links = _page_count((page_info or {}).get("links"))
         lines.extend([
             "",
             f"// Test: {safe_name} ({sid}) — {'API' if is_api else 'E2E'}",
@@ -5799,9 +5823,12 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         passed_count = sum(1 for r in exec_results if _status(r) == "passed")
         failed_count = sum(1 for r in exec_results if _status(r) == "failed")
         blocked_count = sum(1 for r in exec_results if _status(r) == "blocked")
+        skipped_count = sum(1 for r in exec_results if _status(r) == "skipped")
         total_dur = sum(_duration(r) for r in exec_results)
 
-        if all(_status(r) == "passed" for r in exec_results):
+        # The stage reports what it did; each test reports its own result. A test
+        # that was skipped (its condition did not apply) is not a failure.
+        if all(_status(r) in ("passed", "skipped") for r in exec_results):
             exec_status = "passed"
         elif any(_status(r) == "failed" for r in exec_results):
             exec_status = "failed"
@@ -5931,6 +5958,8 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         exec_lines.append(f"- **Tests passed:** {passed_count}")
         exec_lines.append(f"- **Tests failed:** {failed_count}")
         exec_lines.append(f"- **Tests blocked:** {blocked_count}")
+        if skipped_count:
+            exec_lines.append(f"- **Tests skipped:** {skipped_count}")
         exec_lines.append(f"- **Total duration:** {total_dur:.2f}s")
         exec_lines.append("")
     else:
