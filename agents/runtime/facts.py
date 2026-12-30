@@ -181,6 +181,14 @@ def facts_for(stage: str, text: str, root: Path, story_id: str) -> dict:
                     f"{skipped} test(s) skipped, not failed: the run was already signed in, "
                     "so the saved session carried the sign-in and the sign-in test did not "
                     "sign in a second time")
+            unrecorded = 0
+            m = re.search(r"Tests failed:\s*(\d+)", text or "")
+            if m:
+                unrecorded = int(m.group(1))
+            if unrecorded:
+                summary += (f" {unrecorded} test(s) that the spec ran left no per-test record, "
+                            "so this report does not claim a result for them; the execution "
+                            "artifact lists them as failed.")
             decisions.append(f"{len(records)} test record(s) written with steps and assertions")
             decisions.append(f"{len(records)} test records written with steps and assertions")
             if assertions:

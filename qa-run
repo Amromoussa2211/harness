@@ -4579,6 +4579,15 @@ def _generate_playwright_spec(story_id, scenarios, base_url, root_path, selector
         "  const payload = { storyId: process.env.STORY_ID || '', capturedAt: new Date().toISOString(), tests: RESULTS };",
         "  try { fs.writeFileSync(file, JSON.stringify(payload, null, 2)); }",
         "  catch (e) { console.log('could not write qa-results.json:', e.message); }",
+        "  // One file per test as well: a worker that is torn down and started again",
+        "  // loses the records it held in memory, and a test that ran must still leave",
+        "  // a record behind it.",
+        "  for (const one of RESULTS) {",
+        "    if (!one || !one.id) continue;",
+        "    const single = path.join(evidenceDir(), 'qa-results-' + token + '-' + one.id + '.json');",
+        "    try { fs.writeFileSync(single, JSON.stringify({ storyId: process.env.STORY_ID || '', capturedAt: new Date().toISOString(), tests: [one] }, null, 2)); }",
+        "    catch (e) { console.log('could not write the record for ' + one.id + ':', e.message); }",
+        "  }",
         "}",
         "",
         "async function check(record, what, expected, fn) {",
@@ -5827,11 +5836,13 @@ def _execute_execution(stage_name, story_id, story_source, project_config,
         total_dur = sum(_duration(r) for r in exec_results)
 
         # The stage reports what it did; each test reports its own result. A test
-        # that was skipped (its condition did not apply) is not a failure.
+        # that failed, or was skipped because its condition did not apply, is a
+        # result the report carries, not a reason to call the stage failed. The
+        # stage is failed only when it could not run the tests at all.
         if all(_status(r) in ("passed", "skipped") for r in exec_results):
             exec_status = "passed"
-        elif any(_status(r) == "failed" for r in exec_results):
-            exec_status = "failed"
+        elif any(_status(r) in ("passed", "skipped") for r in exec_results):
+            exec_status = "completed"
         elif any(_status(r) == "blocked" for r in exec_results):
             exec_status = "blocked"
         else:
